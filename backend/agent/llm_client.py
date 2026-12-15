@@ -9,22 +9,65 @@ from backend.config import settings
 
 
 def _strip_think_tags(text: str) -> str:
-    """移除模型在 content 中輸出的 <think>...</think> 推理區塊。"""
-    return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    """移除模型輸出的思考區塊，相容成對 <think>...</think> 與僅含結尾 </think> 的 Qwen3 模板。"""
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+    if "</think>" in cleaned:
+        cleaned = cleaned.rsplit("</think>", 1)[-1]
+    if "<think>" in cleaned:
+        cleaned = cleaned.split("<think>", 1)[0]
+    return cleaned.strip()
 
 
-def extract_json_object(raw_text: str) -> dict[str, Any]:
-    """從模型回覆中安全萃取出 JSON 物件，容錯處理 Markdown code fence。"""
+def extract_json_object(
+    raw_text: str,
+    preferred_keys: Optional[set[str]] = None,
+) -> dict[str, Any]:
+    """從模型回覆中精準萃取出合法 JSON 物件，避免多個大括號或思考殘留導致 Extra data。"""
     cleaned = _strip_think_tags(raw_text)
-    fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, flags=re.DOTALL)
-    if fence_match:
-        cleaned = fence_match.group(1)
-    else:
-        start = cleaned.find("{")
-        end = cleaned.rfind("}")
-        if start != -1 and end != -1 and end > start:
-            cleaned = cleaned[start : end + 1]
-    return json.loads(cleaned)
+    if not cleaned:
+        raise ValueError("模型回覆為空（深度推理可能已耗盡 max_tokens 額度）")
+
+    decoder = json.JSONDecoder()
+    candidates: list[dict[str, Any]] = []
+
+    # 1. 優先解析 Markdown ```json ... ``` 區塊
+    for match in re.finditer(r"```(?:json)?\s*(.*?)\s*```", cleaned, flags=re.DOTALL):
+        block = match.group(1).strip()
+        try:
+            obj = json.loads(block)
+            if isinstance(obj, dict):
+                candidates.append(obj)
+        except json.JSONDecodeError:
+            pass
+
+    # 2. 若無 code fence，使用 raw_decode 逐一抽出所有完整合法的 JSON dict
+    if not candidates:
+        idx = 0
+        length = len(cleaned)
+        while idx < length:
+            brace_pos = cleaned.find("{", idx)
+            if brace_pos == -1:
+                break
+            try:
+                obj, end_pos = decoder.raw_decode(cleaned, brace_pos)
+                if isinstance(obj, dict):
+                    candidates.append(obj)
+                    idx = end_pos
+                    continue
+            except json.JSONDecodeError:
+                pass
+            idx = brace_pos + 1
+
+    if not candidates:
+        preview = cleaned[:160].replace("\n", " ")
+        raise ValueError(f"回覆中找不到合法 JSON 物件（內容前段：{preview}）")
+
+    # 若指定預期欄位，從後往前挑出最符合結構的物件；否則取最後一個物件
+    if preferred_keys:
+        for cand in reversed(candidates):
+            if preferred_keys.intersection(cand.keys()):
+                return cand
+    return candidates[-1]
 
 
 class LLMClient:
@@ -52,11 +95,11 @@ class LLMClient:
         max_tokens: Optional[int] = None,
     ) -> str:
         """
-        呼叫課程 LLM（非串流，Gateway 不支援 stream）。
-        - Stage 1 工具調度：enable_thinking=False（預設關閉，回應快）
-        - Stage 2 跨模態交叉判決：enable_thinking=True（開啟深度推理）
+        呼叫課程 LLM（非串流）。
+        - Stage 1 工具調度：enable_thinking=False（求快）
+        - Stage 2 跨模態交叉判決：enable_thinking=True（預設給足 4096 tokens 防止截斷）
         """
-        resolved_max_tokens = max_tokens or (2500 if enable_thinking else 1024)
+        resolved_max_tokens = max_tokens or (4096 if enable_thinking else 1200)
         kwargs: dict[str, Any] = {
             "model": settings.LLM_MODEL,
             "messages": messages,
@@ -70,29 +113,3 @@ class LLMClient:
         resp = self._client.chat.completions.create(**kwargs)
         content = resp.choices[0].message.content or ""
         return content.strip()
-
-
-if __name__ == "__main__":
-    print(f"測試連線模型: {settings.LLM_MODEL} @ {settings.LLM_BASE_URL}")
-    client = LLMClient()
-
-    fast_reply = client.chat(
-        messages=[
-            {"role": "system", "content": "你是資安助理，請用繁體中文簡短回覆。"},
-            {"role": "user", "content": "請用一句話確認你已上線，並說出你的任務是防釣魚鑑識。"},
-        ],
-        enable_thinking=False,
-    )
-    print("✅ [快速模式] 回應成功:\n", _strip_think_tags(fast_reply))
-
-    think_reply = client.chat(
-        messages=[
-            {"role": "system", "content": "你是資安鑑識專家，僅輸出合法 JSON。"},
-            {
-                "role": "user",
-                "content": '網域註冊 2 天、無組織欄位、畫面自稱中華郵政，請輸出 {"mismatch": true/false, "reason": "簡述"}',
-            },
-        ],
-        enable_thinking=True,
-    )
-    print("✅ [深度推理模式] JSON 解析成功:\n", extract_json_object(think_reply))
