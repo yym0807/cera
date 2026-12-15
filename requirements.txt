@@ -1,0 +1,14 @@
+openai
+httpx
+python-dotenv
+fastapi
+uvicorn[standard]
+pydantic
+cryptography
+python-whois
+beautifulsoup4
+tldextract
+pillow
+rapidocr
+onnxruntime
+streamlit

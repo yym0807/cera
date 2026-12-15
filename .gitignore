@@ -1,0 +1,27 @@
+# Python & 虛擬環境
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 機密金鑰與憑證（嚴禁上傳）
+.env
+certs/*.crt
+certs/*.pem
+certs/*.key
+certs/*.cer
+
+# 測試與暫存截圖
+*.png
+*.jpg
+!extension/icons/*.png
+temp/
+logs/
+old/
+
+# 系統與編輯器設定
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
