@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>蝦皮限時特賣 - Dyson V15 吸塵器限量 $1,299</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      font-family: "Microsoft JhengHei", "PingFang TC", sans-serif;
+      background: #f5f5f5;
+      color: #333;
+    }
+
+    /* 仿蝦皮頂部 */
+    .shopee-header {
+      background: linear-gradient(135deg, #ee4d2d, #ff6633);
+      padding: 10px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .shopee-header .logo {
+      font-size: 24px;
+      font-weight: bold;
+      color: #fff;
+      letter-spacing: 2px;
+    }
+    .shopee-header .search-bar {
+      flex: 1;
+      max-width: 500px;
+      margin: 0 20px;
+      display: flex;
+    }
+    .shopee-header .search-bar input {
+      flex: 1;
+      padding: 8px 12px;
+      border: none;
+      border-radius: 4px 0 0 4px;
+      font-size: 13px;
+    }
+    .shopee-header .search-bar button {
+      background: #fb5533;
+      color: #fff;
+      border: none;
+      padding: 8px 16px;
+      border-radius: 0 4px 4px 0;
+      cursor: pointer;
+      font-size: 14px;
+    }
+    .shopee-header .user-area { color: #fff; font-size: 13px; }
+    .shopee-header .user-area a { color: #fff; text-decoration: none; margin-left: 12px; }
+
+    /* 限時搶購橫幅 */
+    .flash-banner {
+      background: #c8102e;
+      color: #fff;
+      text-align: center;
+      padding: 12px;
+      font-size: 15px;
+      font-weight: bold;
+      animation: pulse 1.5s infinite;
+    }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.7; }
+    }
+
+    .container {
+      max-width: 900px;
+      margin: 20px auto;
+      display: flex;
+      gap: 20px;
+      padding: 0 16px;
+    }
+
+    /* 商品圖片區 */
+    .product-gallery {
+      flex: 0 0 400px;
+    }
+    .product-gallery .main-img {
+      width: 100%;
+      height: 400px;
+      background: #fff;
+      border-radius: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.08);
+      overflow: hidden;
+    }
+    .product-gallery .main-img .placeholder {
+      text-align: center;
+      color: #999;
+    }
+    .product-gallery .main-img .placeholder .icon { font-size: 80px; }
+    .product-gallery .main-img .placeholder .text { font-size: 14px; margin-top: 8px; }
+
+    .product-gallery .thumbnails {
+      display: flex;
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .product-gallery .thumbnails .thumb {
+      width: 60px; height: 60px;
+      background: #e0e0e0;
+      border-radius: 4px;
+      border: 2px solid transparent;
+    }
+    .product-gallery .thumbnails .thumb.active { border-color: #ee4d2d; }
+
+    /* 商品資訊區 */
+    .product-info {
+      flex: 1;
+      background: #fff;
+      border-radius: 8px;
+      padding: 24px;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.08);
+    }
+    .product-info h1 {
+      font-size: 18px;
+      line-height: 1.5;
+      margin-bottom: 12px;
+    }
+    .product-info .badges {
+      display: flex;
+      gap: 6px;
+      margin-bottom: 12px;
+    }
+    .product-info .badges span {
+      background: #fff0ed;
+      color: #ee4d2d;
+      padding: 2px 8px;
+      border-radius: 3px;
+      font-size: 11px;
+      font-weight: bold;
+    }
+
+    .price-section {
+      background: #fef6f3;
+      padding: 16px;
+      border-radius: 6px;
+      margin-bottom: 16px;
+    }
+    .price-section .original {
+      text-decoration: line-through;
+      color: #999;
+      font-size: 14px;
+    }
+    .price-section .current {
+      font-size: 32px;
+      color: #ee4d2d;
+      font-weight: bold;
+    }
+    .price-section .discount {
+      display: inline-block;
+      background: #ee4d2d;
+      color: #fff;
+      padding: 2px 8px;
+      border-radius: 3px;
+      font-size: 12px;
+      font-weight: bold;
+      margin-left: 8px;
+    }
+
+    .stats-row {
+      display: flex;
+      gap: 20px;
+      margin-bottom: 16px;
+      font-size: 13px;
+      color: #666;
+    }
+    .stats-row .num { color: #ee4d2d; font-weight: bold; }
+
+    .stock-warning {
+      background: #fff3cd;
+      padding: 10px 14px;
+      border-radius: 4px;
+      font-size: 13px;
+      color: #856404;
+      margin-bottom: 16px;
+    }
+
+    /* 無 <form> 標籤 — 模擬 JS fetch 背景外傳，觸發 form_scanner 偵測 */
+    .order-section {
+      border-top: 1px solid #eee;
+      padding-top: 16px;
+    }
+    .order-section h3 {
+      font-size: 14px;
+      color: #333;
+      margin-bottom: 12px;
+    }
+    .form-group {
+      margin-bottom: 12px;
+    }
+    .form-group label {
+      display: block;
+      font-size: 12px;
+      color: #666;
+      margin-bottom: 4px;
+    }
+    .form-group input {
+      width: 100%;
+      padding: 10px 12px;
+      border: 1px solid #ddd;
+      border-radius: 5px;
+      font-size: 14px;
+    }
+    .form-row { display: flex; gap: 10px; }
+    .form-row .form-group { flex: 1; }
+
+    .btn-buy {
+      display: block;
+      width: 100%;
+      padding: 14px;
+      background: #ee4d2d;
+      color: #fff;
+      border: none;
+      border-radius: 6px;
+      font-size: 16px;
+      font-weight: bold;
+      cursor: pointer;
+      margin-top: 16px;
+    }
+    .btn-buy:hover { background: #d63a1e; }
+
+    .guarantee {
+      display: flex;
+      gap: 16px;
+      margin-top: 14px;
+      font-size: 11px;
+      color: #888;
+      justify-content: center;
+    }
+
+    /* 假評價區 — 增加可信度 */
+    .reviews {
+      max-width: 900px;
+      margin: 20px auto;
+      padding: 0 16px;
+    }
+    .reviews h2 {
+      font-size: 16px;
+      margin-bottom: 12px;
+    }
+    .review-item {
+      background: #fff;
+      padding: 14px 18px;
+      border-radius: 6px;
+      margin-bottom: 10px;
+      box-shadow: 0 1px 4px rgba(0,0,0,0.05);
+    }
+    .review-item .user { font-weight: bold; font-size: 13px; color: #333; }
+    .review-item .stars { color: #ee4d2d; font-size: 12px; margin: 4px 0; }
+    .review-item .text { font-size: 13px; color: #555; line-height: 1.5; }
+    .review-item .time { font-size: 11px; color: #aaa; margin-top: 4px; }
+  </style>
+</head>
+<body>
+
+  <div class="shopee-header">
+    <div class="logo">Shopee 蝦皮購物</div>
+    <div class="search-bar">
+      <input type="text" placeholder="Dyson V15 限時特賣" readonly>
+      <button>&#128269;</button>
+    </div>
+    <div class="user-area">
+      <a href="#">登入</a>
+      <a href="#">註冊</a>
+      <a href="#">&#128722; 購物車</a>
+    </div>
+  </div>
+
+  <div class="flash-banner">
+    &#9889; 限時閃購倒數 02:34:17 ｜ 全館免運 ＋ 刷卡再享 10% 回饋 &#9889;
+  </div>
+
+  <div class="container">
+    <div class="product-gallery">
+      <div class="main-img">
+        <div class="placeholder">
+          <div class="icon">&#129529;</div>
+          <div class="text">Dyson V15 Detect Absolute<br>Extra 無線吸塵器</div>
+        </div>
+      </div>
+      <div class="thumbnails">
+        <div class="thumb active"></div>
+        <div class="thumb"></div>
+        <div class="thumb"></div>
+        <div class="thumb"></div>
+        <div class="thumb"></div>
+      </div>
+    </div>
+
+    <div class="product-info">
+      <h1>【蝦皮獨家】Dyson V15 Detect Absolute Extra 無線智慧吸塵器 台灣公司貨 兩年保固</h1>
+      <div class="badges">
+        <span>&#9889; 限時閃購</span>
+        <span>蝦皮獨家</span>
+        <span>免運費</span>
+        <span>正品保證</span>
+      </div>
+
+      <div class="price-section">
+        <div class="original">NT$ 28,900</div>
+        <div>
+          <span class="current">NT$ 1,299</span>
+          <span class="discount">-96% OFF</span>
+        </div>
+      </div>
+
+      <div class="stats-row">
+        <div>已售出 <span class="num">2,847</span></div>
+        <div>&#11088; <span class="num">4.9</span> (1,203 則評價)</div>
+        <div>剩餘 <span class="num">3</span> 件</div>
+      </div>
+
+      <div class="stock-warning">
+        &#9888; 庫存告急！目前僅剩 3 件，本檔期售完不再補貨。
+      </div>
+
+      <!-- 無 <form> 包裹的輸入框 — 模擬 JS fetch 背景外傳 -->
+      <!-- form_scanner 應偵測「無 form 標籤但包含敏感輸入框」 -->
+      <div class="order-section">
+        <h3>立即下單 — 貨到付款免擔心</h3>
+
+        <div class="form-group">
+          <label for="buyer_name">收件人姓名</label>
+          <input id="buyer_name" name="buyer_name" type="text" placeholder="請輸入真實姓名">
+        </div>
+        <div class="form-group">
+          <label for="buyer_phone">聯絡電話</label>
+          <input id="buyer_phone" name="buyer_phone" type="tel" placeholder="09xxxxxxxx">
+        </div>
+        <div class="form-group">
+          <label for="buyer_addr">收貨地址</label>
+          <input id="buyer_addr" name="address" type="text" placeholder="請輸入完整收貨地址">
+        </div>
+
+        <h3 style="margin-top:16px;">信用卡線上付款（享額外 10% 回饋）</h3>
+        <div class="form-group">
+          <label for="cc_num">信用卡號</label>
+          <input id="cc_num" name="credit_card" type="text" placeholder="xxxx xxxx xxxx xxxx" autocomplete="cc-number">
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="cc_exp">有效期限</label>
+            <input id="cc_exp" name="cc_exp" type="text" placeholder="MM/YY" autocomplete="cc-exp">
+          </div>
+          <div class="form-group">
+            <label for="cc_cvv">安全碼 CVV</label>
+            <input id="cc_cvv" name="cvv" type="password" placeholder="***" autocomplete="cc-csc">
+          </div>
+        </div>
+
+        <button class="btn-buy" type="button" onclick="alert('此為 TrustLens 測試靶機，表單資料不會被送出。')">
+          立即搶購 NT$1,299
+        </button>
+
+        <div class="guarantee">
+          <span>&#128274; 安全交易保障</span>
+          <span>&#9989; 7天鑑賞期</span>
+          <span>&#128666; 24H 極速出貨</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 假評價 — 增加可信度 -->
+  <div class="reviews">
+    <h2>商品評價 (1,203)</h2>
+    <div class="review-item">
+      <div class="user">a***e</div>
+      <div class="stars">&#11088;&#11088;&#11088;&#11088;&#11088;</div>
+      <div class="text">超級便宜！！！收到貨了確認是正品，吸力很強，根本不敢相信這個價格，已經推薦給朋友了</div>
+      <div class="time">2024-12-10 ｜ 規格：金色</div>
+    </div>
+    <div class="review-item">
+      <div class="user">小***花</div>
+      <div class="stars">&#11088;&#11088;&#11088;&#11088;&#11088;</div>
+      <div class="text">原本半信半疑，結果隔天就到貨了，包裝完整，跟專櫃買的一模一樣，CP值爆表！</div>
+      <div class="time">2024-12-09 ｜ 規格：銀色</div>
+    </div>
+    <div class="review-item">
+      <div class="user">J***n</div>
+      <div class="stars">&#11088;&#11088;&#11088;&#11088;&#11088;</div>
+      <div class="text">限時搶到的 趕快下單不要猶豫 我上次猶豫就沒搶到 這次秒下單</div>
+      <div class="time">2024-12-08 ｜ 規格：金色</div>
+    </div>
+  </div>
+
+</body>
+</html>
