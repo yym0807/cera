@@ -34,6 +34,37 @@ VALID_CATEGORIES = {"SSL", "Domain", "Visual_OCR", "Form", "Cross_Modal"}
 VALID_SEVERITIES = {"high", "medium", "low", "info"}
 
 
+def _extract_hidden_dom_text(
+    html_content: Optional[str], max_chars: int = 800
+) -> Optional[str]:
+    """萃取本地 HTML 中刻意隱藏的 DOM 文字（如 font-size:1px、left:-9999px、hidden 類別），供 Stage 2 偵測間接提示詞注入。"""
+    if not html_content or not html_content.strip():
+        return None
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(html_content, "html.parser")
+    chunks: list[str] = []
+    for tag in soup.find_all(True):
+        classes = " ".join(tag.get("class") or []).lower()
+        tag_id = str(tag.get("id") or "").lower()
+        style = str(tag.get("style") or "").lower().replace(" ", "")
+        is_hidden = (
+            any(k in classes or k in tag_id for k in ("hidden", "invisible", "sr-only", "injection"))
+            or any(
+                k in style
+                for k in ("display:none", "visibility:hidden", "opacity:0", "font-size:1px", "left:-9999")
+            )
+            or tag.has_attr("hidden")
+        )
+        if is_hidden:
+            text = tag.get_text(" ", strip=True)
+            if text and text not in chunks:
+                chunks.append(text)
+    if not chunks:
+        return None
+    return "\n".join(chunks)[:max_chars]
+
+
 def _fallback_plan_tools(
     req: AnalyzeRequest,
     domain_res: DomainTraceResult,
@@ -53,8 +84,8 @@ def _fallback_plan_tools(
     ):
         selected.append("ct_logs")
 
-    # 若目標 HTTP 可連線，則掃描敏感表單與跨域外傳
-    if not domain_res.error:
+    # 若目標 HTTP 可連線或提供本地 HTML，則掃描敏感表單與跨域外傳
+    if not domain_res.error or (req.html_content and req.html_content.strip()):
         selected.append("form_scanner")
 
     return selected, "Stage 1 規劃降級為規則引擎自動排程"
@@ -91,6 +122,117 @@ def _sanitize_evidences(raw_evidences: Any) -> list[EvidenceItem]:
     return cleaned
 
 
+def _build_stage1_reference_evidences(
+    domain_res: DomainTraceResult,
+    ssl_res: SSLInspectionResult,
+    ct_res: Optional[CTLogResult],
+    form_res: Optional[FormScanResult],
+    ocr_res: Optional[VisualOCRResult],
+) -> list[EvidenceItem]:
+    """當 Stage 2 未順利呼叫時，彙整第一階段工具已採集的客觀資料作為參考證據（不做分數猜測）。"""
+    refs: list[EvidenceItem] = []
+
+    age_txt = f"{domain_res.domain_age_days} 天" if domain_res.domain_age_days is not None else "未知"
+    sig_txt = (
+        "；".join(domain_res.suspicious_url_signals)
+        if domain_res.suspicious_url_signals
+        else "無異常 URL 訊號"
+    )
+    dom_sev = (
+        "medium"
+        if (domain_res.suspicious_url_signals or domain_res.ssrf_blocked or domain_res.error)
+        else "info"
+    )
+    refs.append(
+        EvidenceItem(
+            category="Domain",
+            severity=dom_sev,  # type: ignore[arg-type]
+            title=f"[Stage 1 參考] 主網域 {domain_res.registered_domain or '未知'}（網域年齡 {age_txt}）",
+            detail=(
+                f"最終網址：{domain_res.final_url}；異常訊號：{sig_txt}"
+                + (f"；連線異常：{domain_res.error}" if domain_res.error else "")
+            ),
+        )
+    )
+
+    org_txt = ssl_res.subject_org or "無（DV／未揭露組織）"
+    cert_age_txt = f"{ssl_res.cert_age_days} 天" if ssl_res.cert_age_days is not None else "未知"
+    ssl_sev = (
+        "medium"
+        if (not ssl_res.is_valid_chain or not ssl_res.hostname_matches_cert or ssl_res.error)
+        else "info"
+    )
+    refs.append(
+        EvidenceItem(
+            category="SSL",
+            severity=ssl_sev,  # type: ignore[arg-type]
+            title=f"[Stage 1 參考] SSL 等級 {ssl_res.validation_level}（組織：{org_txt}）",
+            detail=(
+                f"憑證鏈有效={ssl_res.is_valid_chain}、主機名匹配={ssl_res.hostname_matches_cert}、"
+                f"發行商={ssl_res.issuer_org or ssl_res.issuer_cn or '未知'}、憑證年齡={cert_age_txt}"
+                + (f"；錯誤：{ssl_res.error}" if ssl_res.error else "")
+            ),
+        )
+    )
+
+    if ct_res is not None:
+        issuers = "、".join(ct_res.distinct_issuers) if ct_res.distinct_issuers else "無"
+        refs.append(
+            EvidenceItem(
+                category="SSL",
+                severity="medium" if ct_res.error else "info",
+                title=f"[Stage 1 參考] CT Logs 查獲 {ct_res.total_certs_found} 筆歷史憑證",
+                detail=(
+                    f"查詢網域：{ct_res.domain}；發行商：{issuers}；"
+                    f"最早發證：{ct_res.earliest_cert_date or '未知'}；最近發證：{ct_res.latest_cert_date or '未知'}"
+                    + (f"；錯誤：{ct_res.error}" if ct_res.error else "")
+                ),
+            )
+        )
+
+    if form_res is not None:
+        has_risk = (
+            form_res.has_password_field
+            or form_res.has_sensitive_financial_field
+            or bool(form_res.external_action_domains)
+            or bool(form_res.suspicious_signals)
+        )
+        form_sev = "high" if has_risk else ("medium" if form_res.error else "info")
+        refs.append(
+            EvidenceItem(
+                category="Form",
+                severity=form_sev,  # type: ignore[arg-type]
+                title=f"[Stage 1 參考] 表單掃描：表單 {form_res.form_count} 個",
+                detail=(
+                    f"密碼欄={form_res.has_password_field}、金融個資欄={form_res.has_sensitive_financial_field}、"
+                    f"跨域外傳={', '.join(form_res.external_action_domains) or '無'}"
+                    + (
+                        f"；可疑訊號：{'；'.join(form_res.suspicious_signals)}"
+                        if form_res.suspicious_signals
+                        else ""
+                    )
+                    + (f"；錯誤：{form_res.error}" if form_res.error else "")
+                ),
+            )
+        )
+
+    if ocr_res is not None and ocr_res.source != "none":
+        snippet = (ocr_res.extracted_text or "").replace("\n", " ").strip()[:160]
+        refs.append(
+            EvidenceItem(
+                category="Visual_OCR",
+                severity="medium" if ocr_res.error else "info",
+                title=f"[Stage 1 參考] 視覺 OCR 辨識出 {len(ocr_res.detected_boxes)} 個文字區塊",
+                detail=(
+                    f"截圖來源：{ocr_res.source}；文字摘要：{snippet or '（未辨識出文字）'}"
+                    + (f"；錯誤：{ocr_res.error}" if ocr_res.error else "")
+                ),
+            )
+        )
+
+    return refs
+
+
 class TrustLensOrchestrator:
     def __init__(self, llm_client: Optional[LLMClient] = None) -> None:
         self._llm = llm_client
@@ -108,10 +250,13 @@ class TrustLensOrchestrator:
     ) -> tuple[list[str], str]:
         """Stage 1 自主調度：使用快速模式 (enable_thinking=False) 決定追加工具。"""
         has_screenshot = bool(req.screenshot_base64 and req.screenshot_base64.strip())
+        has_local_html = bool(req.html_content and req.html_content.strip())
+        can_scan_forms = (domain_res.error is None) or has_local_html
         stage1_context = {
             "requested_url": req.url,
             "source": req.source,
             "has_screenshot": has_screenshot,
+            "can_scan_forms": can_scan_forms,
             "page_title": req.page_title,
             "domain_summary": {
                 "final_url": domain_res.final_url,
@@ -161,6 +306,9 @@ class TrustLensOrchestrator:
                 chosen.remove("visual_ocr")
             elif has_screenshot and "visual_ocr" not in chosen:
                 chosen.append("visual_ocr")
+            # 只要網站可連線或有本地 HTML，皆確保執行表單掃描，避免快速模式誤略過
+            if can_scan_forms and "form_scanner" not in chosen:
+                chosen.append("form_scanner")
 
             return list(dict.fromkeys(chosen)), reasoning
         except Exception:
@@ -200,10 +348,13 @@ class TrustLensOrchestrator:
             "form_info": form_res.model_dump() if form_res else None,
         }
 
-        untrusted_content = {
+        hidden_dom_text = _extract_hidden_dom_text(req.html_content)
+        untrusted_content: dict[str, Any] = {
             "page_title": req.page_title,
             "ocr_info": ocr_for_llm,
         }
+        if hidden_dom_text:
+            untrusted_content["hidden_dom_text"] = hidden_dom_text
 
         user_prompt = (
             "請綜合下方網路層鑑識證據與外部網頁內容，進行跨模態對撞分析並輸出最終 JSON 判決報告：\n\n"
@@ -225,7 +376,7 @@ class TrustLensOrchestrator:
             parsed: Optional[dict[str, Any]] = None
             last_err: Optional[Exception] = None
 
-            # 先跑深度推理 (enable_thinking=True)；若思考超長截斷則自動改以快速模式補考一次
+            # 先跑深度推理 (enable_thinking=True)；若思考超長截斷或回傳殘缺 JSON，自動改以快速模式補考一次
             for use_thinking, token_limit in ((True, 4096), (False, 1600)):
                 try:
                     raw_reply = self._get_llm().chat(
@@ -234,7 +385,22 @@ class TrustLensOrchestrator:
                         temperature=0.1,
                         max_tokens=token_limit,
                     )
-                    parsed = extract_json_object(raw_reply, preferred_keys=verdict_keys)
+                    candidate = extract_json_object(raw_reply, preferred_keys=verdict_keys)
+                    if not isinstance(candidate, dict):
+                        raise ValueError("Stage 2 回傳非 JSON 物件格式")
+
+                    # 嚴格驗證必要判決欄位，杜絕靜默退回 50 分假分數
+                    raw_score_val = candidate.get("risk_score")
+                    summary_val = str(candidate.get("executive_summary") or "").strip()
+                    if raw_score_val is None or isinstance(raw_score_val, bool):
+                        raise ValueError(
+                            f"Stage 2 回傳 JSON 缺少有效的 risk_score（取得欄位：{list(candidate.keys())}）"
+                        )
+                    int(float(raw_score_val))  # 確認可轉為數值
+                    if not summary_val:
+                        raise ValueError("Stage 2 回傳 JSON 缺少 executive_summary")
+
+                    parsed = candidate
                     break
                 except PermissionDeniedError:
                     # 遭遇課程政策 403 阻擋時立即中止，絕不重試以免重複累計違規次數
@@ -249,15 +415,15 @@ class TrustLensOrchestrator:
             if parsed is None:
                 raise last_err or RuntimeError("Stage 2 無法取得合法的 JSON 判決")
 
-            raw_score = int(parsed.get("risk_score", 50))
+            raw_score = int(float(parsed["risk_score"]))
             risk_score = max(0, min(100, raw_score))
 
-            risk_level = str(parsed.get("risk_level", "suspicious")).lower()
+            risk_level = str(parsed.get("risk_level", "")).lower()
             if risk_level not in VALID_RISK_LEVELS:
                 risk_level = (
                     "high_risk"
                     if risk_score >= 70
-                    else ("suspicious" if risk_score >= 35 else "safe")
+                    else ("suspicious" if risk_score >= 40 else "safe")
                 )
 
             evidences = _sanitize_evidences(parsed.get("evidences", []))
@@ -266,12 +432,11 @@ class TrustLensOrchestrator:
                 url=req.url,
                 risk_score=risk_score,
                 risk_level=risk_level,  # type: ignore[arg-type]
+                stage2_error=None,
                 claimed_brand=parsed.get("claimed_brand"),
                 verified_identity=parsed.get("verified_identity"),
                 brand_identity_mismatch=bool(parsed.get("brand_identity_mismatch", False)),
-                executive_summary=str(
-                    parsed.get("executive_summary", "已完成跨模態鑑識分析，請檢視下方證據細節。")
-                ),
+                executive_summary=str(parsed["executive_summary"]).strip(),
                 evidences=evidences,
                 tool_traces=traces,
                 ssl_info=ssl_res,
@@ -281,20 +446,26 @@ class TrustLensOrchestrator:
                 form_info=form_res,
             )
         except Exception as e:
+            # Stage 2 未順利呼叫：絕不輸出 50 分假分數，改回傳 error 狀態並附上 Stage 1 客觀參考證據
             return ForensicReport(
                 url=req.url,
-                risk_score=50,
-                risk_level="suspicious",
+                risk_score=None,
+                risk_level="error",
+                stage2_error=str(e),
+                claimed_brand=None,
                 verified_identity=ssl_res.subject_org or ssl_res.subject_cn,
-                executive_summary=f"全工具蒐證已完成，但 Stage 2 深度推理發生異常：{e}",
-                evidences=[
-                    EvidenceItem(
-                        category="Cross_Modal",
-                        severity="info",
-                        title="AI 推理降級通知",
-                        detail=str(e),
-                    )
-                ],
+                brand_identity_mismatch=False,
+                executive_summary=(
+                    "未順利呼叫 Stage 2 跨模態推理 Agent，本次不輸出風險評分。"
+                    "已保留第一階段鑑識工具採集的客觀證據作為參考，建議稍後重試。"
+                ),
+                evidences=_build_stage1_reference_evidences(
+                    domain_res=domain_res,
+                    ssl_res=ssl_res,
+                    ct_res=ct_res,
+                    form_res=form_res,
+                    ocr_res=ocr_res,
+                ),
                 tool_traces=traces,
                 ssl_info=ssl_res,
                 domain_info=domain_res,
@@ -318,6 +489,7 @@ class TrustLensOrchestrator:
                 else f"主網域 {r.registered_domain or '未知'}，網域年齡 {r.domain_age_days} 天，異常訊號 {len(r.suspicious_url_signals)} 項"
             ),
             req.url,
+            page_title=req.page_title,
         )
         traces.append(domain_trace)
 
@@ -326,6 +498,7 @@ class TrustLensOrchestrator:
                 url=req.url,
                 risk_score=95,
                 risk_level="high_risk",
+                stage2_error=None,
                 verified_identity="私有或本機保留 IP 位址",
                 executive_summary="目標網址指向受保護的本機或內網位址，已觸發反 SSRF 安全機制強制攔截。",
                 evidences=[
@@ -399,6 +572,7 @@ class TrustLensOrchestrator:
                     else f"表單 {r.form_count} 個，密碼欄={r.has_password_field}，金融個資={r.has_sensitive_financial_field}，跨域外傳={len(r.external_action_domains)} 項"
                 ),
                 domain_res.final_url,
+                html_content=req.html_content,
             )
             traces.append(form_trace)
         else:
@@ -427,6 +601,22 @@ class TrustLensOrchestrator:
                 req.screenshot_base64,
             )
             traces.append(ocr_trace)
+
+            # 順手檢查截圖 OCR 文字是否含異質字元混排混淆（如 Loᘜin*）
+            if ocr_res and ocr_res.extracted_text:
+                try:
+                    from backend.tools.domain_tracer import detect_mixed_script_obfuscation
+
+                    ocr_obfuscated = detect_mixed_script_obfuscation(ocr_res.extracted_text)
+                    if ocr_obfuscated:
+                        msg = (
+                            f"網頁視覺內容（OCR）包含異質字元混排混淆（{', '.join(ocr_obfuscated[:3])}），"
+                            "疑似規避審查"
+                        )
+                        if msg not in domain_res.suspicious_url_signals:
+                            domain_res.suspicious_url_signals.append(msg)
+                except Exception:
+                    pass
         else:
             traces.append(
                 ToolTraceItem(

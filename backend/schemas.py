@@ -13,6 +13,10 @@ class AnalyzeRequest(BaseModel):
         description="由 Chrome 插件 captureVisibleTab() 或 Streamlit 傳入的網頁截圖 (Base64 PNG/JPEG)",
     )
     page_title: Optional[str] = Field(default=None, description="分頁標題（選填）")
+    html_content: Optional[str] = Field(
+        default=None,
+        description="選填：本地靶機或離線網頁 HTML 原始碼，供 form_scanner 直接解析而不重抓網路",
+    )
     source: Literal["extension", "dashboard", "api"] = Field(
         default="extension", description="請求來源端"
     )
@@ -126,8 +130,17 @@ class ForensicReport(BaseModel):
     analyzed_at_utc: str = Field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
-    risk_score: int = Field(..., ge=0, le=100, description="0（安全）至 100（高度確認釣魚／詐騙）")
-    risk_level: Literal["safe", "suspicious", "high_risk"]
+    risk_score: Optional[int] = Field(
+        default=None,
+        ge=0,
+        le=100,
+        description="0（安全）至 100（高度確認釣魚／詐騙）；Stage 2 未順利執行時為 None",
+    )
+    risk_level: Literal["safe", "suspicious", "high_risk", "error"] = "error"
+    stage2_error: Optional[str] = Field(
+        default=None,
+        description="Stage 2 推理 Agent 未順利執行時的錯誤訊息；正常完成時為 None",
+    )
     claimed_brand: Optional[str] = Field(
         default=None, description="視覺 OCR 或網頁內容自稱的品牌（如：中華郵政、蝦皮購物）"
     )

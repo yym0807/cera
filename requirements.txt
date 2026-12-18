@@ -12,3 +12,4 @@ pillow
 rapidocr
 onnxruntime
 streamlit
+playwright

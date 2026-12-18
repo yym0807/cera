@@ -1,8 +1,10 @@
 import ipaddress
+import re
 import socket
+import unicodedata
 from datetime import datetime, timezone
 from typing import Optional
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 import httpx
 import tldextract
@@ -24,6 +26,72 @@ IMPERSONATED_BRANDS = {
     "post", "chunghwa", "fetnet", "taiwanmobile",
 }
 
+# 常見被釣魚集團濫用的免費靜態託管／文件／建站平台（LOTS）
+SHARED_HOSTING_DOMAINS = {
+    "gitbook.io",
+    "github.io",
+    "gitlab.io",
+    "pages.dev",
+    "workers.dev",
+    "vercel.app",
+    "netlify.app",
+    "webflow.io",
+    "wixsite.com",
+    "sites.google.com",
+    "blogspot.com",
+    "firebaseapp.com",
+    "web.app",
+    "notion.site",
+    "canva.site",
+    "r2.dev",
+    "azurewebsites.net",
+    "herokuapp.com",
+}
+
+# 允許與拉丁字母正常混排的東亞文字腳本（避免中英、日英正常雙語標題誤報）
+_BENIGN_NON_LATIN_SCRIPTS = {
+    "CJK", "HIRAGANA", "KATAKANA", "HANGUL", "BOPOMOFO", "IDEOGRAPHIC",
+}
+
+
+def detect_mixed_script_obfuscation(text: Optional[str]) -> list[str]:
+    """
+    偵測單一詞彙中夾雜「拉丁字母 + 異質非 CJK 字母（如 Loᘜin*、西里爾同形字）」
+    或藏有不可見格式字元 (Cf) 的混淆攻擊，回傳可疑詞彙清單。
+    """
+    if not text or not text.strip():
+        return []
+
+    suspicious_tokens: list[str] = []
+    tokens = re.split(r"[\s/\\|:;,()\[\]{}<>\"'?!]+", text)
+
+    for token in tokens:
+        if not token:
+            continue
+        has_latin = False
+        exotic_scripts: set[str] = set()
+        has_invisible = False
+
+        for ch in token:
+            cat = unicodedata.category(ch)
+            if cat == "Cf":  # 零寬空白、方向控制等不可見格式字元
+                has_invisible = True
+                continue
+            if not cat.startswith("L"):  # 略過數字與 ®、™、* 等符號
+                continue
+            char_name = unicodedata.name(ch, "")
+            script = char_name.split(" ", 1)[0] if char_name else "UNKNOWN"
+            if script == "LATIN":
+                has_latin = True
+            elif script not in _BENIGN_NON_LATIN_SCRIPTS:
+                exotic_scripts.add(script)
+
+        if (has_latin and exotic_scripts) or (has_latin and has_invisible):
+            clean_tok = token[:40]
+            if clean_tok not in suspicious_tokens:
+                suspicious_tokens.append(clean_tok)
+
+    return suspicious_tokens
 
 def _normalize_url(raw_url: str) -> str:
     target = raw_url.strip()
@@ -113,6 +181,24 @@ def _analyze_url_signals(url: str, ext: tldextract.ExtractResult) -> list[str]:
             )
             break
 
+    # 7. 免費／共享公有託管平台（LOTS）偵測
+    reg_full = (ext.top_domain_under_public_suffix or "").lower()
+    host_lower = hostname.lower()
+    for platform in SHARED_HOSTING_DOMAINS:
+        if reg_full == platform or host_lower == platform or host_lower.endswith(f".{platform}"):
+            signals.append(
+                f"託管於共享／免費公有平台（{platform}）："
+                "網域年齡、萬用 SSL 憑證與 CT Logs 僅代表平台本身，無法證明子網域內容之品牌真實性"
+            )
+            break
+
+    # 8. URL 主機名與路徑是否夾雜非 ASCII 異質字元混排
+    url_obfuscated = detect_mixed_script_obfuscation(unquote(f"{hostname}{parsed.path}"))
+    if url_obfuscated:
+        signals.append(
+            f"網址包含異質字元混排混淆（{', '.join(url_obfuscated[:3])}），疑似同形字規避偵測"
+        )
+
     return signals
 
 
@@ -164,6 +250,7 @@ def trace_domain(
     timeout: float = 6.0,
     max_redirects: int = 8,
     allow_private: bool = False,
+    page_title: Optional[str] = None,
 ) -> DomainTraceResult:
     """
     手法 2：網域特徵、跳轉鏈與反 SSRF 追蹤工具。
@@ -253,6 +340,13 @@ def trace_domain(
         raw_signals.append(
             f"跨網域轉址：從 '{init_ext.top_domain_under_public_suffix}' 跳轉至 '{ext.top_domain_under_public_suffix}'"
         )
+        
+    if page_title:
+        title_obfuscated = detect_mixed_script_obfuscation(page_title)
+        if title_obfuscated:
+            raw_signals.append(
+                f"網頁標題包含異質字元混排混淆（{', '.join(title_obfuscated[:3])}），疑似規避關鍵字審查"
+            )
 
     dedup_signals = list(dict.fromkeys(raw_signals))
     created_utc, age_days = _lookup_domain_age(ext.top_domain_under_public_suffix)

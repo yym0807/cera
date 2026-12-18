@@ -5,7 +5,7 @@ TrustLens 結合 **網路層 SSL 憑證深度鑑識** 與 **多媒體視覺 OCR�
 ## 系統運作流程
 
 1. **第一階段（快速蒐證與動態調度，關閉深度推理）**
-   * **優先身分鑑識**：固定先執行 SSL 憑證解析（簽發年齡、DV/OV/EV、組織欄 `O`、SAN）與網域／跳轉追蹤（WHOIS 年齡、URL 混淆、反 SSRF 攔截）。
+   * **優先身分鑑識**：固定先執行 SSL 憑證解析（簽發年齡、DV/OV/EV、組織欄 `O`、SAN）與網域／跳轉追蹤（WHOIS 年齡、URL 混淆、免費託管平台偵測、反 SSRF 攔截）。
    * **動態追查**：依初步異常自主決定是否補查 `crt.sh` CT Logs、表單跨域外傳掃描，或執行截圖 OCR 辨識網頁宣稱的品牌與話術。
 2. **第二階段（跨模態交叉判決，開啟 `enable_thinking`）**
    * 將外部網頁與 OCR 文字包覆於獨立資料標籤以防範間接提示詞注入，交叉對撞「視覺宣稱品牌」與「SSL 真實身分」是否矛盾，輸出含風險評分（0–100）與具體證據鏈的結構化報告。
@@ -40,9 +40,14 @@ conda create -n trustlens python=3.14 -y
 conda activate trustlens
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
+
+# 下載 Playwright 無頭瀏覽器（供即時網址無痕截圖與靶機渲染 OCR 使用）
+playwright install chromium
 ```
 
-> **WSL 使用者備註**：若執行 RapidOCR 發生缺少 `libGL.so.1` 錯誤，請補裝系統依賴：`sudo apt update && sudo apt install -y libgl1 libglib2.0-0`。
+> **WSL／Linux 使用者備註**：
+> * 若執行 RapidOCR 發生缺少 `libGL.so.1` 錯誤，請補裝：`sudo apt update && sudo apt install -y libgl1 libglib2.0-0`。
+> * 若 Playwright 啟動 Chromium 缺少系統函式庫，請改執行：`playwright install --with-deps chromium`。
 
 ### 2. 設定金鑰與課程憑證
 1. 複製環境變數範本並填入個人金鑰與課程 API 位址：
@@ -55,6 +60,23 @@ python -m pip install -r requirements.txt
 ```bash
 python -c "from backend.schemas import AnalyzeRequest; print('Schema OK:', AnalyzeRequest(url='[https://example.com](https://example.com)'))"
 ```
+
+## 啟動鑑識儀表板（Streamlit Dashboard）
+
+確認已啟動對應 Python 環境（`conda activate trustlens`）並位於專案根目錄後，執行以下指令即可啟動儀表板：
+
+```bash
+# 一般桌面環境啟動（會自動開啟瀏覽器）
+streamlit run dashboard/app.py
+
+# WSL／遠端伺服器／無頭模式啟動（不會嘗試自動彈出瀏覽器）
+streamlit run dashboard/app.py --server.headless true
+```
+
+啟動後於瀏覽器開啟終端機顯示的網址（預設為 `http://localhost:8501`），側邊欄提供三種操作模式：
+* **🌐 即時網址鑑識**：貼上可疑網址，後端以無痕沙盒瀏覽器自動截圖並執行雙階段跨模態鑑識（亦內建安全對照組與反 SSRF 快捷測試）。
+* **🎯 內建靶機一鍵實測**：一鍵載入 `mock_phishing_sites/` 下的 5 支高仿真釣魚／詐騙網頁進行完整測試與 OCR 紅框驗證。
+* **💾 離線快照重播**：免呼叫 LLM，秒開先前從儀表板儲存於 `mock_phishing_sites/` 的 `.json` 鑑識快照與截圖。
 
 ## 安全與協作規範
 
