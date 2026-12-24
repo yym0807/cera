@@ -1,14 +1,15 @@
-# TrustLens：基於 SSL 深度鑑識與跨圖文推理之防釣魚／防詐瀏覽器 Agent
+# CERA：結合憑證鑑識與跨模態證據推理的防釣魚 Agent
 
-TrustLens 結合 **網路層 SSL 憑證深度鑑識** 與 **多媒體視覺 OCR（RapidOCR）**，並以 `qwen3.6:35b-a3b` 作為雙階段自主決策核心，專門偵測掛載合法免費憑證、使用免洗網域與圖片藏字的零時差（Zero-day）釣魚與詐騙網站。
+**CERA（Certificate & Evidence Reasoning Agent）** 結合 **網路層 SSL 憑證深度鑑識**、**外部品牌官方網域查證** 與 **多媒體視覺 OCR（RapidOCR）**，並以 `qwen3.6:35b-a3b` 作為雙階段自主決策核心，專門偵測掛載合法免費憑證、使用免洗網域、濫用共享託管平台（LOTS）與圖片藏字的零時差（Zero-day）釣魚與詐騙網站。
 
 ## 系統運作流程
 
 1. **第一階段（快速蒐證與動態調度，關閉深度推理）**
-   * **優先身分鑑識**：固定先執行 SSL 憑證解析（簽發年齡、DV/OV/EV、組織欄 `O`、SAN）與網域／跳轉追蹤（WHOIS 年齡、URL 混淆、免費託管平台偵測、反 SSRF 攔截）。
-   * **動態追查**：依初步異常自主決定是否補查 `crt.sh` CT Logs、表單跨域外傳掃描，或執行截圖 OCR 辨識網頁宣稱的品牌與話術。
+   * **優先身分鑑識**：固定先執行網域／跳轉追蹤（WHOIS 年齡、URL 混淆、免費託管平台偵測、反 SSRF 攔截）與 SSL 憑證解析（簽發年齡、DV/OV/EV、組織欄 `O`、SAN）。
+   * **動態追查**：依初步異常自主決定是否補查 `crt.sh`／Cert Spotter CT Logs、表單跨域外傳與跳板連結掃描，或執行截圖 OCR 辨識網頁宣稱的品牌與話術。
+   * **品牌官方網域查證**：針對共享託管平台或缺乏 OV/EV 組織背書之頁面，條件觸發外部搜尋比對宣稱品牌的官方主網域。
 2. **第二階段（跨模態交叉判決，開啟 `enable_thinking`）**
-   * 將外部網頁與 OCR 文字包覆於獨立資料標籤以防範間接提示詞注入，交叉對撞「視覺宣稱品牌」與「SSL 真實身分」是否矛盾，輸出含風險評分（0–100）與具體證據鏈的結構化報告。
+   * 將外部網頁、OCR 文字與外部搜尋結果包覆於獨立隔離標籤以防範間接提示詞注入，交叉對撞「視覺宣稱品牌」與「憑證／網域真實身分」是否矛盾，輸出含風險評分（0–100）與具體證據鏈的結構化報告。
 
 ## 專案結構與分工
 
@@ -18,7 +19,7 @@ trustlens/
 │   ├── schemas.py          # [三人共用合約] API 請求、工具輸出與最終報告資料格式
 │   ├── main.py / config.py # [yym] FastAPI 本地服務入口與環境設定
 │   ├── agent/              # [weichen] LLM 連線封裝、雙階段調度核心與防注入 Prompt
-│   └── tools/              # [weichen] SSL、網域跳轉、CT Logs、表單掃描與 RapidOCR 工具
+│   └── tools/              # [weichen] SSL、網域追蹤、CT Logs、表單掃描、RapidOCR 與品牌查證工具
 ├── dashboard/              # [ray] 第一階段 Streamlit 鑑識儀表板
 ├── extension/              # [ray] 第二階段 Chrome 瀏覽器擴充功能 (Manifest V3)
 ├── mock_phishing_sites/    # [ray] Demo 與評估用高仿真釣魚／詐騙靶機

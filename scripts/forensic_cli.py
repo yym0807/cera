@@ -180,7 +180,7 @@ def run_single_target(
         print(f"[*] 嘗試以無痕 Playwright 擷取畫面: {target_url}")
         screenshot_b64 = _try_playwright_screenshot(target_url)
 
-    print(f"[*] 開始執行 TrustLens 雙階段鑑識: {target_url}")
+    print(f"[*] 開始執行 CERA 雙階段鑑識: {target_url}")
     from backend.agent.orchestrator import orchestrator
     req = AnalyzeRequest(
         url=target_url,
@@ -200,7 +200,7 @@ def run_single_target(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="TrustLens 命令列鑑識與真實釣魚連結採集工具"
+        description="CERA 命令列鑑識與真實釣魚連結採集工具"
     )
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument(

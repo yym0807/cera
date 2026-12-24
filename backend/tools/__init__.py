@@ -13,6 +13,10 @@ from backend.tools.domain_tracer import trace_domain
 from backend.tools.form_scanner import scan_forms
 from backend.tools.ssl_inspector import inspect_ssl
 from backend.tools.visual_ocr import run_visual_ocr
+from backend.tools.brand_verifier import (
+    should_verify_brand,
+    verify_brand_official_domain,
+)
 
 # 統一抑制鑑識工具刻意對異常憑證目標發起非驗證請求時的警告
 warnings.filterwarnings("ignore", category=urllib3.exceptions.InsecureRequestWarning)
@@ -61,4 +65,6 @@ __all__ = [
     "run_visual_ocr",
     "serialize_for_llm",
     "execute_forensic_tool",
+    "should_verify_brand",
+    "verify_brand_official_domain",
 ]

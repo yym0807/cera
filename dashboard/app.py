@@ -1,5 +1,5 @@
 """
-TrustLens 鑑識儀表板 — Streamlit 前端介面
+CERA（Certificate & Evidence Reasoning Agent）鑑識儀表板 — Streamlit 前端介面
 功能：內建靶機一鍵實測（本地 HTML ＋ Playwright 自動截圖快取）、即時網址審查（含無痕自動截圖）、
       離線快照重播與一鍵存檔、風險燈號（含 Stage 2 錯誤降級呈現）、品牌身分對撞卡、SSL 卡片、
       工具軌跡、OCR 紅框對照、證據鏈、JSON 匯出
@@ -75,7 +75,7 @@ MOCK_TARGETS: dict[str, dict] = {
 
 # ── 頁面設定 ─────────────────────────────────────────────
 st.set_page_config(
-    page_title="TrustLens 鑑識儀表板",
+    page_title="CERA 鑑識儀表板",
     page_icon="🔍",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -268,29 +268,35 @@ def _render_mock_html_to_png(
 
 def _capture_live_url_to_b64(
     url: str, wait_ms: int = 1800
-) -> tuple[Optional[str], Optional[str], Optional[str]]:
-    """
-    透過獨立子行程啟動乾淨無痕 Playwright 擷取即時外部網頁截圖與 <title>。
-    - 預先執行反 SSRF 檢查，避免本機/內網位址被瀏覽器存取
-    - 停用下載 (accept_downloads=False)、容錯釣魚站異常憑證 (ignore_https_errors=True)
-    - page.goto 加上逾時容錯，即使第三方資源卡死仍會擷取已繪製的首屏畫面
-    回傳：(screenshot_b64, detected_title, error_msg)
-    """
+) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
     is_safe, block_reason = _is_safe_public_http_url(url)
     if not is_safe:
-        return None, None, block_reason
+        return None, None, None, block_reason
 
     script = (
-        "import json, sys\n"
+        "import ipaddress, json, socket, sys\n"
         "from urllib.parse import urlparse\n"
         "from playwright.sync_api import sync_playwright\n"
-        "url, out_png, out_meta, wait_ms = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])\n"
-        "BLOCKED_PREFIXES = ('127.', '10.', '192.168.', '169.254.', '0.')\n"
+        "url, out_png, out_meta, out_html, wait_ms = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])\n"
+        "def _is_private_host(host):\n"
+        "    h = (host or '').lower().rstrip('.')\n"
+        "    if not h or h in ('localhost', 'localhost.localdomain') or h.endswith(('.localhost', '.local', '.internal')):\n"
+        "        return True\n"
+        "    try:\n"
+        "        for info in socket.getaddrinfo(h, None):\n"
+        "            ip = ipaddress.ip_address(info[4][0])\n"
+        "            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:\n"
+        "                ip = ip.ipv4_mapped\n"
+        "            if not ip.is_global or ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_unspecified:\n"
+        "                return True\n"
+        "    except Exception:\n"
+        "        return False\n"
+        "    return False\n"
         "def guard_route(route):\n"
-        "    req_url = route.request.url\n"
-        "    p = urlparse(req_url)\n"
-        "    host = (p.hostname or '').lower()\n"
-        "    if p.scheme not in ('http', 'https', 'data', 'blob') or host == 'localhost' or host.startswith(BLOCKED_PREFIXES):\n"
+        "    p = urlparse(route.request.url)\n"
+        "    if p.scheme in ('data', 'blob'):\n"
+        "        route.continue_()\n"
+        "    elif p.scheme not in ('http', 'https') or _is_private_host(p.hostname):\n"
         "        route.abort()\n"
         "    else:\n"
         "        route.continue_()\n"
@@ -315,35 +321,69 @@ def _capture_live_url_to_b64(
         "    except Exception:\n"
         "        pass\n"
         "    page.wait_for_timeout(wait_ms)\n"
+        "    INTERSTITIAL_KWS = ('verifying secure connection', 'establishing encrypted', 'checking your browser', 'just a moment', 'redirecting', 'please wait', '驗證中', '正在跳轉')\n"
+        "    prev_url = page.url\n"
+        "    saw_interstitial = False\n"
+        "    for _ in range(5):\n"
+        "        try:\n"
+        "            body_snip = (page.inner_text('body') or '')[:500].lower()\n"
+        "            title_snip = (page.title() or '').lower()\n"
+        "            combined = f'{title_snip} {body_snip}'\n"
+        "        except Exception:\n"
+        "            page.wait_for_timeout(1200)\n"
+        "            continue\n"
+        "        matched_kw = any(kw in combined for kw in INTERSTITIAL_KWS)\n"
+        "        if matched_kw:\n"
+        "            saw_interstitial = True\n"
+        "        if matched_kw or len(body_snip.strip()) < 40:\n"
+        "            page.wait_for_timeout(1200)\n"
+        "            if page.url != prev_url:\n"
+        "                prev_url = page.url\n"
+        "                page.wait_for_timeout(1000)\n"
+        "        else:\n"
+        "            break\n"
         "    title = (page.title() or '').strip()[:120]\n"
+        "    rendered_html = page.evaluate('''() => {\n"
+        "        const clone = document.documentElement.cloneNode(true);\n"
+        "        clone.querySelectorAll('script, style, svg, noscript').forEach(el => el.remove());\n"
+        "        return clone.outerHTML || '';\n"
+        "    }''')[:300000]\n"
+        "    if saw_interstitial:\n"
+        "        rendered_html = '<meta name=\"cera-interstitial-bypassed\" content=\"true\">\\n' + rendered_html\n"
         "    page.screenshot(path=out_png, full_page=False)\n"
         "    with open(out_meta, 'w', encoding='utf-8') as f:\n"
-        "        json.dump({'title': title}, f, ensure_ascii=False)\n"
+        "        json.dump({'title': title, 'final_url': page.url}, f, ensure_ascii=False)\n"
+        "    with open(out_html, 'w', encoding='utf-8') as f:\n"
+        "        f.write(rendered_html)\n"
         "    context.close()\n"
         "    browser.close()\n"
     )
     try:
-        with tempfile.TemporaryDirectory(prefix="trustlens_cap_") as tmpdir:
+        with tempfile.TemporaryDirectory(prefix="cera_cap_") as tmpdir:
             out_png = Path(tmpdir) / "capture.png"
             out_meta = Path(tmpdir) / "meta.json"
+            out_html = Path(tmpdir) / "rendered.html"
             proc = subprocess.run(
-                [sys.executable, "-c", script, url, str(out_png), str(out_meta), str(wait_ms)],
+                [sys.executable, "-c", script, url, str(out_png), str(out_meta), str(out_html), str(wait_ms)],
                 capture_output=True,
                 text=True,
-                timeout=30,
+                timeout=45,
             )
             if proc.returncode == 0 and out_png.exists():
                 b64 = base64.b64encode(out_png.read_bytes()).decode("ascii")
                 detected_title: Optional[str] = None
+                rendered_html: Optional[str] = None
                 if out_meta.exists():
                     meta = json.loads(out_meta.read_text(encoding="utf-8"))
                     detected_title = meta.get("title") or None
-                return b64, detected_title, None
-            return None, None, _extract_playwright_error(proc)
+                if out_html.exists():
+                    rendered_html = out_html.read_text(encoding="utf-8") or None
+                return b64, detected_title, rendered_html, None
+            return None, None, None, _extract_playwright_error(proc)
     except subprocess.TimeoutExpired:
-        return None, None, "網頁載入逾時（超過 30 秒），已略過自動截圖"
+        return None, None, None, "網頁載入逾時（超過 45 秒），已略過自動截圖"
     except Exception as e:
-        return None, None, str(e)
+        return None, None, None, str(e)
 
 
 def _get_or_create_mock_screenshot(
@@ -440,8 +480,8 @@ if "live_url_input" not in st.session_state:
 
 
 # ── 側邊欄：三模式切換 ───────────────────────────────────
-st.sidebar.title("🔍 TrustLens")
-st.sidebar.caption("SSL 深度鑑識 × 跨圖文推理 防釣魚 Agent")
+st.sidebar.title("🔍 CERA")
+st.sidebar.caption("結合憑證鑑識與跨模態證據推理的防釣魚 Agent")
 st.sidebar.markdown("---")
 
 mode = st.sidebar.radio(
@@ -508,7 +548,7 @@ if mode == "🎯 內建靶機一鍵實測":
             )
 
             with st.spinner(
-                "🔍 TrustLens 雙階段鑑識中⋯⋯（假網域 DNS／WHOIS 查詢可能需 15～30 秒，請稍候）"
+                "🔍 CERA 雙階段鑑識中⋯⋯（假網域 DNS／WHOIS 查詢可能需 15～30 秒，請稍候）"
             ):
                 try:
                     st.session_state.report = orchestrator.analyze(req)
@@ -554,12 +594,13 @@ elif mode == "🌐 即時網址鑑識":
             normalized_url = raw_url if "://" in raw_url else f"https://{raw_url}"
             screenshot_b64: Optional[str] = None
             resolved_title: Optional[str] = None
+            rendered_html: Optional[str] = None
 
             if uploaded_screenshot is not None:
                 screenshot_b64 = base64.b64encode(uploaded_screenshot.getvalue()).decode("ascii")
             elif auto_capture_live:
                 with st.spinner("📸 正在於無痕沙盒瀏覽器擷取網頁畫面供 OCR 辨識⋯⋯"):
-                    screenshot_b64, resolved_title, cap_err = _capture_live_url_to_b64(
+                    screenshot_b64, resolved_title, rendered_html, cap_err = _capture_live_url_to_b64(
                         normalized_url
                     )
                 if cap_err:
@@ -571,11 +612,12 @@ elif mode == "🌐 即時網址鑑識":
                 url=normalized_url,
                 page_title=resolved_title,
                 screenshot_base64=screenshot_b64,
+                html_content=rendered_html,
                 source="dashboard",
             )
 
             with st.spinner(
-                "🔍 TrustLens 雙階段鑑識分析中⋯⋯（SSL 鑑識 → 網域追蹤 → 動態工具調度 → 跨模態推理）"
+                "🔍 CERA 雙階段鑑識分析中⋯⋯（網域追蹤 → SSL 鑑識 → 動態工具調度 → 品牌查證 → 跨模態推理）"
             ):
                 try:
                     st.session_state.report = orchestrator.analyze(req)
@@ -608,11 +650,11 @@ else:
 report: Optional[ForensicReport] = st.session_state.report
 
 if report is None:
-    st.markdown("## 🔍 TrustLens 鑑識儀表板")
+    st.markdown("## 🔍 CERA 鑑識儀表板")
     st.markdown(
-        "結合 **SSL 憑證深度鑑識**、**敏感表單掃描** 與 **RapidOCR 跨圖文推理** 的防釣魚 Agent 系統。\n\n"
+        "**CERA（Certificate & Evidence Reasoning Agent）**：結合 **憑證深度鑑識**、**敏感表單與跳板掃描**、**品牌官方網域查證** 與 **RapidOCR 跨模態證據推理** 的防釣魚 Agent 系統。\n\n"
         "- **🎯 內建靶機一鍵實測**：直接載入 `mock_phishing_sites/` 的 5 支高仿真釣魚網頁，自動餵給表單掃描並渲染截圖跑 OCR。\n"
-        "- **🌐 即時網址鑑識**：貼上真實可疑連結，自動由無痕沙盒瀏覽器截圖並完成五工具雙階段推理。\n"
+        "- **🌐 即時網址鑑識**：貼上真實可疑連結，自動由無痕沙盒瀏覽器截圖並完成六大鑑識工具與雙階段跨模態推理。\n"
         "- **💾 離線快照重播**：秒開已保存的真實釣魚案例快照與 OCR 紅框圖。"
     )
     st.stop()
@@ -801,6 +843,29 @@ with tabs[3]:
         if dom.domain_created_utc:
             st.caption(f"網域建立時間：{dom.domain_created_utc}")
 
+        bv = getattr(report, "brand_verification", None)
+        if bv is not None:
+            st.markdown("##### 🔎 品牌官方網域查證")
+            if bv.error:
+                st.warning(f"⚠️ 查證未完成：{bv.error}")
+            elif not bv.queried:
+                st.info(f"略過外部搜尋：{bv.skip_reason or '未達觸發條件'}")
+            else:
+                match_txt = (
+                    "✅ 吻合" if bv.matches_official_domain is True
+                    else ("❌ 不吻合" if bv.matches_official_domain is False else "➖ 無法判定")
+                )
+                st.markdown(
+                    f"**候選品牌：** `{bv.candidate_brand}` ｜ **搜尋來源：** `{bv.provider}` ｜ "
+                    f"**官方網域比對：** {match_txt}"
+                )
+                if bv.official_domain_candidates:
+                    st.markdown(f"**候選官方主網域：** `{', '.join(bv.official_domain_candidates)}`")
+                if bv.hits:
+                    with st.expander(f"檢視搜尋結果摘要（{len(bv.hits)} 筆）"):
+                        for h in bv.hits:
+                            st.markdown(f"- **[{html.escape(h.domain)}]** {_escape_md_dollars(h.title)} — `{h.url}`")
+
 # ── Tab 5：CT Logs ────────────────────────────────────────
 with tabs[4]:
     ct = report.ct_logs
@@ -906,7 +971,7 @@ with tabs[7]:
         st.download_button(
             label="📥 下載完整 JSON 報告",
             data=report_json,
-            file_name=f"trustlens_report_{safe_slug}.json",
+            file_name=f"cera_report_{safe_slug}.json",
             mime="application/json",
             use_container_width=True,
         )

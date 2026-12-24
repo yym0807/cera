@@ -17,6 +17,7 @@ from backend.schemas import (
     SSLInspectionResult,
     ToolTraceItem,
     VisualOCRResult,
+    BrandVerificationResult,
 )
 from backend.tools import (
     execute_forensic_tool,
@@ -26,6 +27,8 @@ from backend.tools import (
     scan_forms,
     serialize_for_llm,
     trace_domain,
+    should_verify_brand,
+    verify_brand_official_domain,
 )
 
 VALID_DYNAMIC_TOOLS = ("ct_logs", "form_scanner", "visual_ocr")
@@ -128,6 +131,7 @@ def _build_stage1_reference_evidences(
     ct_res: Optional[CTLogResult],
     form_res: Optional[FormScanResult],
     ocr_res: Optional[VisualOCRResult],
+    brand_res: Optional[BrandVerificationResult] = None,
 ) -> list[EvidenceItem]:
     """當 Stage 2 未順利呼叫時，彙整第一階段工具已採集的客觀資料作為參考證據（不做分數猜測）。"""
     refs: list[EvidenceItem] = []
@@ -229,11 +233,22 @@ def _build_stage1_reference_evidences(
                 ),
             )
         )
+    if brand_res is not None and brand_res.queried:
+        cands = ", ".join(brand_res.official_domain_candidates[:3]) or "無"
+        b_sev = "high" if brand_res.matches_official_domain is False else "info"
+        refs.append(
+            EvidenceItem(
+                category="Cross_Modal",
+                severity=b_sev,  # type: ignore[arg-type]
+                title=f"[Stage 1 參考] 品牌官方網域查證：{brand_res.candidate_brand}",
+                detail=f"候選官方網域：{cands}；與目標網域（{brand_res.target_registered_domain}）吻合={brand_res.matches_official_domain}",
+            )
+        )
 
     return refs
 
 
-class TrustLensOrchestrator:
+class CERAOrchestrator:
     def __init__(self, llm_client: Optional[LLMClient] = None) -> None:
         self._llm = llm_client
 
@@ -324,6 +339,7 @@ class TrustLensOrchestrator:
         ocr_res: Optional[VisualOCRResult],
         traces: list[ToolTraceItem],
         plan_reasoning: str,
+        brand_res: Optional[BrandVerificationResult] = None,
     ) -> ForensicReport:
         """Stage 2 深度推理：開啟 enable_thinking=True 執行跨模態身分對撞判決。"""
         # 剔除 OCRBox 座標陣列，僅將辨識文字與統計送給 LLM，避免撐爆 Token
@@ -346,6 +362,9 @@ class TrustLensOrchestrator:
             "ssl_info": json.loads(serialize_for_llm(ssl_res, max_chars=2000)),
             "ct_logs": ct_res.model_dump() if ct_res else None,
             "form_info": form_res.model_dump() if form_res else None,
+            "brand_verification_summary": (
+                brand_res.model_dump(exclude={"hits"}) if brand_res else None
+            ),
         }
 
         hidden_dom_text = _extract_hidden_dom_text(req.html_content)
@@ -356,14 +375,23 @@ class TrustLensOrchestrator:
         if hidden_dom_text:
             untrusted_content["hidden_dom_text"] = hidden_dom_text
 
+        search_hits_block = ""
+        if brand_res and brand_res.hits:
+            search_hits_block = (
+                "\n\n<untrusted_search_results>\n"
+                f"{json.dumps([h.model_dump() for h in brand_res.hits], ensure_ascii=False, indent=2)}\n"
+                "</untrusted_search_results>"
+            )
+
         user_prompt = (
-            "請綜合下方網路層鑑識證據與外部網頁內容，進行跨模態對撞分析並輸出最終 JSON 判決報告：\n\n"
+            "請綜合下方網路層鑑識證據、外部網頁內容與（若有）品牌查證搜尋結果，進行跨模態對撞分析並輸出最終 JSON 判決報告：\n\n"
             "<forensic_evidence>\n"
             f"{json.dumps(network_evidence, ensure_ascii=False, indent=2)}\n"
             "</forensic_evidence>\n\n"
             "<untrusted_page_content>\n"
             f"{json.dumps(untrusted_content, ensure_ascii=False, indent=2)}\n"
             "</untrusted_page_content>"
+            f"{search_hits_block}"
         )
 
         messages = [
@@ -444,6 +472,7 @@ class TrustLensOrchestrator:
                 ct_logs=ct_res,
                 ocr_info=ocr_res,
                 form_info=form_res,
+                brand_verification=brand_res,
             )
         except Exception as e:
             # Stage 2 未順利呼叫：絕不輸出 50 分假分數，改回傳 error 狀態並附上 Stage 1 客觀參考證據
@@ -465,6 +494,7 @@ class TrustLensOrchestrator:
                     ct_res=ct_res,
                     form_res=form_res,
                     ocr_res=ocr_res,
+                    brand_res=brand_res,
                 ),
                 tool_traces=traces,
                 ssl_info=ssl_res,
@@ -472,10 +502,11 @@ class TrustLensOrchestrator:
                 ct_logs=ct_res,
                 ocr_info=ocr_res,
                 form_info=form_res,
+                brand_verification=brand_res,
             )
 
     def analyze(self, req: AnalyzeRequest) -> ForensicReport:
-        """執行完整雙階段 TrustLens 鑑識流程。"""
+        """執行完整雙階段 CERA 鑑識流程。"""
         traces: list[ToolTraceItem] = []
 
         # === Stage 1A：優先執行網域與跳轉追蹤（內含反 SSRF 檢查）===
@@ -511,6 +542,7 @@ class TrustLensOrchestrator:
                 ],
                 tool_traces=traces,
                 domain_info=domain_res,
+                brand_verification=None,
             )
 
         # === Stage 1B：針對跳轉最終網址執行 SSL 深度鑑識 ===
@@ -627,6 +659,47 @@ class TrustLensOrchestrator:
                     summary="未提供網頁截圖，略過視覺 OCR 辨識",
                 )
             )
+        # === Stage 1D：宣稱品牌官方網域外部查證（僅在 LOTS 或無組織 DV 等情況觸發）===
+        brand_res: Optional[BrandVerificationResult] = None
+        need_verify, verify_reason = should_verify_brand(
+            domain_res=domain_res,
+            ssl_res=ssl_res,
+            page_title=req.page_title,
+            ocr_text=ocr_res.extracted_text if ocr_res else None,
+        )
+        if need_verify:
+            brand_res, brand_trace = execute_forensic_tool(
+                "stage1_dynamic",
+                "brand_verifier",
+                verify_brand_official_domain,
+                lambda r: (
+                    f"查證異常：{r.error}"
+                    if r.error
+                    else (
+                        f"略過搜尋（{r.skip_reason}）"
+                        if not r.queried
+                        else (
+                            f"品牌「{r.candidate_brand}」官方候選：{', '.join(r.official_domain_candidates[:3]) or '無'}"
+                            f"｜吻合目標={r.matches_official_domain}"
+                        )
+                    )
+                ),
+                domain_res.final_url,
+                page_title=req.page_title,
+                ocr_text=ocr_res.extracted_text if ocr_res else None,
+                llm_client=self._get_llm(),
+            )
+            traces.append(brand_trace)
+        else:
+            traces.append(
+                ToolTraceItem(
+                    stage="stage1_dynamic",
+                    tool_name="brand_verifier",
+                    status="skipped",
+                    duration_ms=0,
+                    summary=verify_reason,
+                )
+            )
 
         # === Stage 2：跨模態深度推理判決 ===
         return self._run_stage2_verdict(
@@ -638,10 +711,11 @@ class TrustLensOrchestrator:
             ocr_res=ocr_res,
             traces=traces,
             plan_reasoning=plan_reasoning,
+            brand_res=brand_res,
         )
 
 
-orchestrator = TrustLensOrchestrator()
+orchestrator = CERAOrchestrator()
 
 
 if __name__ == "__main__":

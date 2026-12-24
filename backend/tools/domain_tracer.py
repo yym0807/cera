@@ -103,36 +103,36 @@ def _normalize_url(raw_url: str) -> str:
 
 
 def _check_ssrf_blocked(hostname: str, allow_private: bool = False) -> tuple[bool, Optional[str]]:
-    """
-    反 SSRF 安全檢查：解析目標主機的所有 IP，攔截本機、內網與雲端中繼資料網段。
-    回傳 (是否被攔截, 攔截原因)。
-    """
     if allow_private or not hostname:
         return False, None
 
     lower_host = hostname.lower().rstrip(".")
-    if lower_host in {"localhost", "localhost.localdomain"}:
-        return True, f"SSRF 防護攔截：禁止連線至本機位址 ({hostname})"
+    if lower_host in {"localhost", "localhost.localdomain"} or lower_host.endswith(
+        (".localhost", ".local", ".internal")
+    ):
+        return True, f"SSRF 防護攔截：禁止連線至本機或內網位址 ({hostname})"
 
     try:
         addr_infos = socket.getaddrinfo(hostname, None)
     except socket.gaierror:
-        # DNS 查無紀錄交由後續流程回報，不算 SSRF
         return False, None
 
     for info in addr_infos:
         ip_str = info[4][0]
         try:
             ip_obj = ipaddress.ip_address(ip_str)
+            if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
+                ip_obj = ip_obj.ipv4_mapped
             if (
-                ip_obj.is_private
+                not ip_obj.is_global
+                or ip_obj.is_private
                 or ip_obj.is_loopback
                 or ip_obj.is_link_local
                 or ip_obj.is_multicast
                 or ip_obj.is_reserved
                 or ip_obj.is_unspecified
             ):
-                return True, f"SSRF 防護攔截：目標 {hostname} 解析為受保護的私有／保留 IP ({ip_str})"
+                return True, f"SSRF 防護攔截：目標 {hostname} 解析為受保護的非公網 IP ({ip_str})"
         except ValueError:
             continue
 
@@ -258,6 +258,16 @@ def trace_domain(
     """
     normalized = _normalize_url(url)
     parsed_init = urlparse(normalized)
+
+    if parsed_init.scheme.lower() not in {"http", "https"}:
+        return DomainTraceResult(
+            original_url=url,
+            final_url=normalized,
+            redirect_chain=[normalized],
+            ssrf_blocked=True,
+            error=f"SSRF 防護攔截：僅允許 http/https 協定（收到 {parsed_init.scheme or '無'}）",
+        )
+
     init_host = parsed_init.hostname or ""
 
     if not init_host:
@@ -297,7 +307,17 @@ def trace_domain(
                 resp = client.get(current_url, headers=headers)
                 if resp.is_redirect and "location" in resp.headers:
                     next_url = urljoin(current_url, resp.headers["location"])
-                    next_host = urlparse(next_url).hostname or ""
+                    parsed_next = urlparse(next_url)
+                    if parsed_next.scheme.lower() not in {"http", "https"}:
+                        redirect_chain.append(next_url)
+                        return DomainTraceResult(
+                            original_url=url,
+                            final_url=next_url,
+                            redirect_chain=redirect_chain,
+                            ssrf_blocked=True,
+                            error=f"SSRF 防護攔截：跳轉目標使用非法協定 ({parsed_next.scheme or '無'})",
+                        )
+                    next_host = parsed_next.hostname or ""
 
                     hop_blocked, hop_reason = _check_ssrf_blocked(
                         next_host, allow_private=allow_private

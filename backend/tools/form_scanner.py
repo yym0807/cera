@@ -167,6 +167,10 @@ def scan_forms(
     if len(forms) == 0 and (has_password or has_financial):
         signals.append("無 <form> 標籤但包含敏感輸入框（疑似透過 JavaScript 背景外傳資料）")
 
+    for sig in _scan_external_bridge_links(soup, target_url):
+        if sig not in signals:
+            signals.append(sig)
+
     return FormScanResult(
         form_count=len(forms),
         has_password_field=has_password,
@@ -175,6 +179,140 @@ def scan_forms(
         suspicious_signals=signals,
         error=None,
     )
+
+
+_BRIDGE_CTA_KEYWORDS = (
+    "login", "log in", "sign in", "verify", "connect wallet",
+    "start", "get started", "claim", "download", "official",
+    "登入", "驗證", "補繳", "領取", "立即前往", "開始使用",
+)
+_INTERSTITIAL_TEXT_KEYWORDS = (
+    "verifying secure connection", "establishing encrypted",
+    "checking your browser", "just a moment", "redirecting",
+    "please wait", "驗證中", "正在跳轉",
+)
+
+
+def _is_in_chrome_section(tag, section_names: tuple[str, ...]) -> bool:
+    """檢查元素是否位於頁尾／導覽列／頁首等版面固定區域（避免以寫死網域方式過濾圖示）。"""
+    for parent in tag.parents:
+        if parent.name in section_names:
+            return True
+        role = str(parent.get("role") or "").lower()
+        if role in ("contentinfo", "navigation", "banner"):
+            return True
+    return False
+
+
+def _is_tiny_icon_img(img_tag, threshold_px: int = 48) -> bool:
+    """若 <img> 明確標示為小圖示尺寸（<= 48px），視為一般 UI icon 而非主內容區大圖跳板。"""
+    for attr in ("width", "height"):
+        raw = str(img_tag.get(attr) or "").strip().lower().removesuffix("px")
+        if raw.isdigit() and 0 < int(raw) <= threshold_px:
+            return True
+    return False
+
+
+def _scan_external_bridge_links(soup, base_url: str) -> list[str]:
+    """
+    客觀萃取無表單跳板頁特徵（不寫死任何第三方網域白名單，交由 Stage 2 依情境判讀）：
+    1. 主內容區圖片指向外部網域
+    2. 登入／驗證／官方 CTA 按鈕指向外部網域
+    3. Meta Refresh 與 inline JS 自動跳轉
+    4. 過渡驗證等待頁（Interstitial）
+    """
+    signals: list[str] = []
+    base_ext = tldextract.extract(base_url)
+    base_reg = (
+        base_ext.top_domain_under_public_suffix or urlparse(base_url).hostname or ""
+    ).lower()
+
+    img_external_domains: list[str] = []
+    cta_external_domains: list[str] = []
+
+    def _extract_external_domain(raw_href: str) -> str:
+        href = (raw_href or "").strip()
+        if not href or href.startswith(("#", "javascript:", "mailto:", "tel:", "data:")):
+            return ""
+        full_url = urljoin(base_url, href)
+        parsed = urlparse(full_url)
+        if parsed.scheme not in ("http", "https"):
+            return ""
+        host = (parsed.hostname or "").lower()
+        ext = tldextract.extract(full_url)
+        reg = (ext.top_domain_under_public_suffix or host).lower()
+        # 僅排除同一個註冊主網域，不對第三方網域設靜態白名單
+        if not reg or reg == base_reg:
+            return ""
+        return reg
+
+    # 1 & 2. 掃描外部圖片連結與高風險 CTA 按鈕
+    for a_tag in soup.find_all("a", href=True):
+        ext_reg = _extract_external_domain(a_tag.get("href", ""))
+        if not ext_reg:
+            continue
+
+        img_tag = a_tag.find("img")
+        if img_tag is not None:
+            # 僅依 DOM 結構排除頁首／導覽列／頁尾與明確小圖示，不靠網域白名單
+            if not _is_in_chrome_section(a_tag, ("footer", "nav", "header")) and not _is_tiny_icon_img(img_tag):
+                if ext_reg not in img_external_domains:
+                    img_external_domains.append(ext_reg)
+        else:
+            # 頁尾外連略過；頁首／主內容區若出現登入／驗證／官方按鈕連向外站則記錄
+            if not _is_in_chrome_section(a_tag, ("footer",)):
+                label_text = a_tag.get_text(" ", strip=True).lower()
+                if any(kw in label_text for kw in _BRIDGE_CTA_KEYWORDS):
+                    if ext_reg not in cta_external_domains:
+                        cta_external_domains.append(ext_reg)
+
+    if img_external_domains:
+        signals.append(
+            f"主內容區圖片超連結指向外部網域（{', '.join(img_external_domains[:5])}），請結合頁面情境核對是否為跳板導流"
+        )
+    if cta_external_domains:
+        signals.append(
+            f"登入／驗證／官方按鈕指向外部網域（{', '.join(cta_external_domains[:5])}），請核對該目標網域是否屬品牌官方"
+        )
+
+    # 3. 偵測 Meta Refresh 自動轉址
+    for meta in soup.find_all("meta", attrs={"http-equiv": True}):
+        if str(meta.get("http-equiv", "")).strip().lower() == "refresh":
+            content = str(meta.get("content", ""))
+            m = re.search(r"url\s*=\s*['\"]?([^'\"\s;>]+)", content, flags=re.IGNORECASE)
+            if m:
+                ext_reg = _extract_external_domain(m.group(1))
+                if ext_reg:
+                    signals.append(f"偵測到 Meta Refresh 自動轉址至外部網域（{ext_reg}）")
+                else:
+                    signals.append("偵測到 Meta Refresh 自動轉址標籤（實際目的地可能於瀏覽器端載入）")
+            break
+
+    # 4. 偵測 inline <script> 自動跳轉至外部網域
+    script_text = "\n".join(
+        s.get_text(" ", strip=False) for s in soup.find_all("script") if not s.get("src")
+    )
+    js_redirect_targets: list[str] = []
+    for m in re.finditer(
+        r"(?:window\.location|document\.location|location\.href|location\.replace|location\.assign)\s*(?:=|\()\s*['\"](https?://[^'\"]+)['\"]",
+        script_text,
+        flags=re.IGNORECASE,
+    ):
+        ext_reg = _extract_external_domain(m.group(1))
+        if ext_reg and ext_reg not in js_redirect_targets:
+            js_redirect_targets.append(ext_reg)
+
+    if js_redirect_targets:
+        signals.append(
+            f"偵測到 JavaScript 自動跳轉至外部網域（{', '.join(js_redirect_targets[:3])}）"
+        )
+
+    # 5. 偵測停留於過渡驗證／轉址畫面
+    visible_text = soup.get_text(" ", strip=True).lower()
+    if len(visible_text) <= 260 and any(k in visible_text for k in _INTERSTITIAL_TEXT_KEYWORDS):
+        signals.append("頁面停留在連線驗證／自動轉址過渡畫面（Interstitial），未能取得真實落地頁內容")
+
+    return signals
 
 
 if __name__ == "__main__":

@@ -124,6 +124,32 @@ class EvidenceItem(BaseModel):
     detail: str
 
 
+class BrandSearchHit(BaseModel):
+    """單筆品牌官方網域查證搜尋結果（經截斷之不可信外部資料）"""
+    title: str
+    url: str
+    domain: str
+    snippet: str = ""
+
+
+class BrandVerificationResult(BaseModel):
+    """Stage 1 進階：宣稱品牌之官方網域外部查證輸出"""
+    queried: bool = False
+    candidate_brand: Optional[str] = None
+    search_query: Optional[str] = None
+    provider: Optional[str] = None
+    official_domain_candidates: list[str] = Field(
+        default_factory=list, description="過濾共享平台與百科／社群站後的候選官方主網域"
+    )
+    target_registered_domain: Optional[str] = None
+    matches_official_domain: Optional[bool] = Field(
+        default=None, description="True=吻合候選官方網域、False=未命中、None=未查證或結果不足"
+    )
+    hits: list[BrandSearchHit] = Field(default_factory=list)
+    skip_reason: Optional[str] = None
+    error: Optional[str] = None
+
+
 class ForensicReport(BaseModel):
     """FastAPI /analyze 回傳的完整結構化報告"""
     url: str
@@ -160,3 +186,4 @@ class ForensicReport(BaseModel):
     ct_logs: Optional[CTLogResult] = None
     ocr_info: Optional[VisualOCRResult] = None
     form_info: Optional[FormScanResult] = None
+    brand_verification: Optional[BrandVerificationResult] = None

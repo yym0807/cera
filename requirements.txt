@@ -13,3 +13,4 @@ rapidocr
 onnxruntime
 streamlit
 playwright
+ddgs

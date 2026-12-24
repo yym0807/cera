@@ -9,7 +9,7 @@ import tldextract
 from backend.schemas import CTLogResult
 
 DEFAULT_HEADERS = {
-    "User-Agent": "TrustLens-Forensic-Agent/0.1 (Academic Security Research)",
+    "User-Agent": "CERA-Forensic-Agent/0.2 (Academic Security Research)",
     "Accept": "application/json",
 }
 
