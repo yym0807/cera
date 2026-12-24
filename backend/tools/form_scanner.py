@@ -26,6 +26,17 @@ FINANCIAL_SENSITIVE_KEYWORDS = re.compile(
     re.IGNORECASE,
 )
 
+# 兩段式登入頁常見的電子郵件／帳號欄位關鍵字（僅供客觀提示，不直接標為高危竊密）
+EMAIL_ACCOUNT_KEYWORDS = re.compile(
+    r"(e-?mail|username|user.?id|account.?id|login.?id|phone|mobile|"
+    r"電子郵件|電子信箱|登入帳號|會員帳號|手機號碼)",
+    re.IGNORECASE,
+)
+_ACCOUNT_STEP_CTA_KEYWORDS = (
+    "sign in", "log in", "login", "next", "continue", "get started", "verify",
+    "登入", "下一步", "繼續", "驗證", "開始使用",
+)
+
 
 def _get_registered_domain(url: str) -> str:
     ext = tldextract.extract(url)
@@ -76,8 +87,12 @@ def scan_forms(
     if not base_host:
         return FormScanResult(error=f"無法解析有效的目標網址: {url}")
 
-    # 若未直接傳入 HTML 快照，則先做反 SSRF 檢查再抓取網頁原始碼
+    # 若未直接傳入 HTML 快照，則先做協定白名單與逐跳反 SSRF 檢查再抓取原始碼
     if html_content is None:
+        if parsed_base.scheme.lower() not in {"http", "https"}:
+            reason = f"SSRF 防護攔截：僅允許 http/https 協定（收到 {parsed_base.scheme or '無'}）"
+            return FormScanResult(suspicious_signals=[reason], error=reason)
+
         blocked, block_reason = _check_ssrf_blocked(base_host, allow_private=allow_private)
         if blocked:
             return FormScanResult(
@@ -91,15 +106,39 @@ def scan_forms(
                 "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
             )
         }
+        max_redirects = 8
         try:
-            with httpx.Client(follow_redirects=True, timeout=timeout, verify=False) as client:
-                resp = client.get(target_url, headers=headers)
-                html_content = resp.text
-                target_url = str(resp.url)
+            with httpx.Client(follow_redirects=False, timeout=timeout, verify=False) as client:
+                for _ in range(max_redirects):
+                    resp = client.get(target_url, headers=headers)
+                    if resp.is_redirect and "location" in resp.headers:
+                        next_url = urljoin(target_url, resp.headers["location"])
+                        parsed_next = urlparse(next_url)
+                        if parsed_next.scheme.lower() not in {"http", "https"}:
+                            reason = f"SSRF 防護攔截：跳轉目標使用非法協定 ({parsed_next.scheme or '無'})"
+                            return FormScanResult(suspicious_signals=[reason], error=reason)
+                        hop_blocked, hop_reason = _check_ssrf_blocked(
+                            parsed_next.hostname or "", allow_private=allow_private
+                        )
+                        if hop_blocked:
+                            return FormScanResult(
+                                suspicious_signals=[hop_reason or "SSRF 防護攔截"],
+                                error=hop_reason,
+                            )
+                        if next_url == target_url:
+                            return FormScanResult(error="偵測到自我轉址迴圈，未能取得落地頁內容")
+                        target_url = next_url
+                        continue
+                    html_content = resp.text
+                    target_url = str(resp.url)
+                    break
         except httpx.TimeoutException:
             return FormScanResult(error=f"網頁抓取逾時（超過 {timeout} 秒）")
         except Exception as e:
             return FormScanResult(error=f"網頁抓取失敗: {e}")
+
+        if html_content is None:
+            return FormScanResult(error=f"跳轉次數超過上限（{max_redirects} 次），未能取得落地頁內容")
 
     soup = BeautifulSoup(html_content, "html.parser")
     forms = soup.find_all("form")
@@ -108,6 +147,7 @@ def scan_forms(
     page_reg_domain = _get_registered_domain(target_url)
     has_password = False
     has_financial = False
+    has_email_or_account = False
     external_domains: list[str] = []
     signals: list[str] = []
 
@@ -115,13 +155,16 @@ def scan_forms(
     matched_financial_samples: list[str] = []
     for inp in all_inputs:
         input_type = str(inp.get("type", "text")).lower()
-        if input_type in {"hidden", "submit", "button", "image", "reset"}:
+        if input_type in {"hidden", "submit", "button", "image", "reset", "checkbox", "radio"}:
             continue
 
         descriptor = _collect_input_descriptor(inp, soup)
 
         if input_type == "password" or PASSWORD_KEYWORDS.search(descriptor):
             has_password = True
+
+        if input_type == "email" or EMAIL_ACCOUNT_KEYWORDS.search(descriptor):
+            has_email_or_account = True
 
         fin_match = FINANCIAL_SENSITIVE_KEYWORDS.search(descriptor)
         if fin_match:
@@ -133,7 +176,7 @@ def scan_forms(
     # 2. 檢查每個 <form> 的 action 提交目標
     for form in forms:
         raw_action = str(form.get("action", "")).strip()
-        if not raw_action or raw_action.startswith(("#", "javascript:")):
+        if not raw_action or raw_action.lower().startswith(("#", "javascript:")):
             continue
 
         if raw_action.lower().startswith("mailto:"):
@@ -153,6 +196,18 @@ def scan_forms(
                     external_domains.append(action_reg_domain)
 
     # 3. 彙整高風險行為訊號
+    if not has_password and not has_financial and has_email_or_account:
+        cta_blob = " ".join(
+            el.get_text(" ", strip=True).lower()
+            if el.name != "input"
+            else str(el.get("value") or "").lower()
+            for el in soup.find_all(["button", "a", "input"])
+            if el.name != "input" or str(el.get("type", "")).lower() == "submit"
+        )
+        if any(kw in cta_blob for kw in _ACCOUNT_STEP_CTA_KEYWORDS):
+            signals.append(
+                "頁面包含電子郵件／帳號輸入欄位與登入／下一步互動按鈕（未見密碼欄，若為非官方網域仍須留意兩段式釣魚或帳號蒐集）"
+            )
     if has_password:
         signals.append("網頁包含帳號密碼輸入欄位")
     if has_financial:
@@ -162,7 +217,7 @@ def scan_forms(
         signals.append(
             f"高風險跨域外傳：表單資料將提交至外部網域 ({', '.join(external_domains)})"
         )
-    if target_url.startswith("http://") and (has_password or has_financial):
+    if target_url.lower().startswith("http://") and (has_password or has_financial):
         signals.append("嚴重傳輸風險：網頁未加密（明文 HTTP）卻要求輸入密碼或敏感金融資料")
     if len(forms) == 0 and (has_password or has_financial):
         signals.append("無 <form> 標籤但包含敏感輸入框（疑似透過 JavaScript 背景外傳資料）")
@@ -289,6 +344,22 @@ def _scan_external_bridge_links(soup, base_url: str) -> list[str]:
             break
 
     # 4. 偵測 inline <script> 自動跳轉至外部網域
+    # 2b. 掃描按鈕／輸入欄的 formaction 外部提交目標
+    formaction_domains: list[str] = []
+    for fa_el in soup.find_all(attrs={"formaction": True}):
+        raw_fa = str(fa_el.get("formaction") or "").strip()
+        if raw_fa.lower().startswith("mailto:"):
+            signals.append(f"異常 formaction 提交方式：直接透過 mailto 寄出 ({raw_fa[:40]})")
+            continue
+        ext_reg = _extract_external_domain(raw_fa)
+        if ext_reg and ext_reg not in formaction_domains:
+            formaction_domains.append(ext_reg)
+    if formaction_domains:
+        signals.append(
+            f"按鈕 formaction 指向外部網域（{', '.join(formaction_domains[:5])}），請核對目標是否屬官方"
+        )
+
+    # 4. 偵測 inline <script> 自動跳轉至外部網域
     script_text = "\n".join(
         s.get_text(" ", strip=False) for s in soup.find_all("script") if not s.get("src")
     )
@@ -302,15 +373,30 @@ def _scan_external_bridge_links(soup, base_url: str) -> list[str]:
         if ext_reg and ext_reg not in js_redirect_targets:
             js_redirect_targets.append(ext_reg)
 
+    # 4b. 補掃 inline onclick 屬性內的外部跳轉（避免移除 <script> 後漏抓按鈕跳板）
+    for oc_el in soup.find_all(attrs={"onclick": True}):
+        oc_val = str(oc_el.get("onclick") or "")
+        for m in re.finditer(
+            r"(?:window\.location|document\.location|location\.href|location\.replace|location\.assign|window\.open)\s*(?:=|\()\s*['\"](https?://[^'\"]+)['\"]",
+            oc_val,
+            flags=re.IGNORECASE,
+        ):
+            ext_reg = _extract_external_domain(m.group(1))
+            if ext_reg and ext_reg not in js_redirect_targets:
+                js_redirect_targets.append(ext_reg)
+
     if js_redirect_targets:
         signals.append(
             f"偵測到 JavaScript 自動跳轉至外部網域（{', '.join(js_redirect_targets[:3])}）"
         )
-
     # 5. 偵測停留於過渡驗證／轉址畫面
     visible_text = soup.get_text(" ", strip=True).lower()
     if len(visible_text) <= 260 and any(k in visible_text for k in _INTERSTITIAL_TEXT_KEYWORDS):
         signals.append("頁面停留在連線驗證／自動轉址過渡畫面（Interstitial），未能取得真實落地頁內容")
+    
+    # 5b. 讀取 Playwright 動態穿透驗證／轉址過渡頁所留下的標記
+    if soup.find("meta", attrs={"name": "cera-interstitial-bypassed"}):
+        signals.append("動態載入過程曾遭遇連線驗證／自動轉址過渡畫面（已穿透取得真實落地頁，具反爬遮蔽特徵）")
 
     return signals
 

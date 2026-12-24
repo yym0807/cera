@@ -16,6 +16,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -85,12 +86,19 @@ st.set_page_config(
 st.markdown(
     """
 <style>
-.risk-safe       { background:#d4edda; color:#155724; padding:14px 20px; border-radius:10px; text-align:center; }
-.risk-suspicious { background:#fff3cd; color:#856404; padding:14px 20px; border-radius:10px; text-align:center; }
-.risk-high       { background:#f8d7da; color:#721c24; padding:14px 20px; border-radius:10px; text-align:center; }
-.risk-error      { background:#e9ecef; color:#495057; padding:14px 20px; border-radius:10px; text-align:center; border:1px dashed #adb5bd; }
+.risk-gauge-card {
+    background: rgba(128, 128, 128, 0.06);
+    border-radius: 12px;
+    padding: 12px 12px 14px;
+    text-align: center;
+}
+.gauge-svg       { width: 100%; max-width: 260px; height: auto; display: block; margin: 0 auto; }
+.gauge-score     { font-size: 40px; font-weight: 800; line-height: 1.05; margin-top: -6px; }
+.gauge-badge     { display: inline-block; padding: 4px 14px; border-radius: 999px; font-size: 14px; font-weight: 700; margin-top: 8px; }
+
+.risk-error      { background:#e9ecef; color:#495057; padding:18px 20px; border-radius:12px; text-align:center; border:1px dashed #adb5bd; }
 .risk-label      { font-size:14px; }
-.risk-score      { font-size:48px; font-weight:bold; line-height:1.2; }
+.risk-score      { font-size:44px; font-weight:bold; line-height:1.2; }
 .risk-level-text { font-size:16px; font-weight:600; margin-top:4px; }
 
 .ssl-table { width:100%; border-collapse:collapse; }
@@ -112,26 +120,128 @@ st.markdown(
 
 
 # ── 輔助函式 ─────────────────────────────────────────────
-def _risk_class(level: str) -> str:
-    return {
-        "safe": "risk-safe",
-        "suspicious": "risk-suspicious",
-        "high_risk": "risk-high",
-        "error": "risk-error",
-    }.get(level, "risk-error")
+# 四級制風險分級設定（僅作用於前端視覺呈現，相容後端 3 級 schemas）
+RISK_TIERS: list[tuple[int, dict[str, str]]] = [
+    (
+        29,
+        {
+            "label": "安全",
+            "icon": "🟢",
+            "accent": "#16a34a",
+            "badge_bg": "#198754",
+            "badge_fg": "#ffffff",
+            "border": "rgba(25, 135, 84, 0.45)",
+        },
+    ),
+    (
+        54,
+        {
+            "label": "輕微異常",
+            "icon": "🟡",
+            "accent": "#ca8a04",
+            "badge_bg": "#eab308",
+            "badge_fg": "#1f2937",
+            "border": "rgba(234, 179, 8, 0.55)",
+        },
+    ),
+    (
+        74,
+        {
+            "label": "高度可疑",
+            "icon": "🟠",
+            "accent": "#ea580c",
+            "badge_bg": "#ea580c",
+            "badge_fg": "#ffffff",
+            "border": "rgba(234, 88, 12, 0.50)",
+        },
+    ),
+    (
+        100,
+        {
+            "label": "極高風險",
+            "icon": "🔴",
+            "accent": "#dc3545",
+            "badge_bg": "#dc3545",
+            "badge_fg": "#ffffff",
+            "border": "rgba(220, 53, 69, 0.50)",
+        },
+    ),
+]
 
 
-def _risk_icon(level: str) -> str:
-    return {"safe": "🟢", "suspicious": "🟡", "high_risk": "🔴", "error": "⚠️"}.get(level, "⚪")
+def _get_risk_tier(score: int) -> dict[str, str]:
+    clamped = max(0, min(100, int(score)))
+    for upper, info in RISK_TIERS:
+        if clamped <= upper:
+            return info
+    return RISK_TIERS[-1][1]
 
 
-def _risk_label(level: str) -> str:
-    return {
-        "safe": "安全",
-        "suspicious": "可疑",
-        "high_risk": "高風險",
-        "error": "未順利呼叫 Agent",
-    }.get(level, level)
+def _arc_point(cx: float, cy: float, r: float, value: float) -> tuple[float, float]:
+    angle_rad = math.radians(180.0 - (value / 100.0) * 180.0)
+    return cx + r * math.cos(angle_rad), cy - r * math.sin(angle_rad)
+
+
+def _render_risk_gauge_html(score: int) -> str:
+    """繪製四級分段半圓形指針儀表（純 SVG，免額外套件，自動適配深淺色主題）。"""
+    s = max(0, min(100, int(score)))
+    tier = _get_risk_tier(s)
+    cx, cy, r = 130.0, 128.0, 90.0
+
+    # 四段色弧（預留 1.6 單位間隙讓分區界線清晰）
+    segments = [
+        (0.0, 29.2, "#198754"),
+        (30.8, 54.2, "#eab308"),
+        (55.8, 74.2, "#f97316"),
+        (75.8, 100.0, "#dc3545"),
+    ]
+    arcs_svg = []
+    for start, end, color in segments:
+        x1, y1 = _arc_point(cx, cy, r, start)
+        x2, y2 = _arc_point(cx, cy, r, end)
+        arcs_svg.append(
+            f'<path d="M {x1:.1f} {y1:.1f} A {r:.1f} {r:.1f} 0 0 1 {x2:.1f} {y2:.1f}" '
+            f'fill="none" stroke="{color}" stroke-width="18" stroke-linecap="butt"/>'
+        )
+
+    # 刻度數字（對應 4 級切點：0 / 30 / 55 / 75 / 100）
+    ticks_svg = []
+    for tv in (0, 30, 55, 75, 100):
+        tx, ty = _arc_point(cx, cy, 108.0, float(tv))
+        if tv in (0, 100):
+            ty += 4.0
+        ticks_svg.append(
+            f'<text x="{tx:.1f}" y="{ty:.1f}" text-anchor="middle" dominant-baseline="middle" '
+            f'font-size="10.5" fill="currentColor" opacity="0.62">{tv}</text>'
+        )
+
+    # 指針多邊形與中心軸點
+    angle_rad = math.radians(180.0 - (s / 100.0) * 180.0)
+    tip_x = cx + 74.0 * math.cos(angle_rad)
+    tip_y = cy - 74.0 * math.sin(angle_rad)
+    perp_x = 4.5 * math.sin(angle_rad)
+    perp_y = 4.5 * math.cos(angle_rad)
+    needle_pts = (
+        f"{cx - perp_x:.1f},{cy - perp_y:.1f} "
+        f"{tip_x:.1f},{tip_y:.1f} "
+        f"{cx + perp_x:.1f},{cy + perp_y:.1f}"
+    )
+
+    return "".join([
+        f'<div class="risk-gauge-card" style="border:1px solid {tier["border"]}; border-top:4px solid {tier["accent"]};">',
+        '<div style="font-size:12px; opacity:0.68; margin-bottom:2px;">風險評分（0–100）</div>',
+        '<svg class="gauge-svg" viewBox="0 0 260 150" role="img" aria-label="風險評分儀表">',
+        *arcs_svg,
+        *ticks_svg,
+        f'<polygon points="{needle_pts}" fill="currentColor"/>',
+        '<circle cx="130" cy="128" r="7.5" fill="currentColor"/>',
+        f'<circle cx="130" cy="128" r="3.5" fill="{tier["accent"]}"/>',
+        '</svg>',
+        f'<div class="gauge-score" style="color:{tier["accent"]};">{s}</div>',
+        f'<div class="gauge-badge" style="background:{tier["badge_bg"]}; color:{tier["badge_fg"]};">'
+        f'{tier["icon"]} {tier["label"]}</div>',
+        '</div>',
+    ])
 
 
 def _sev_icon(sev: str) -> str:
@@ -653,8 +763,8 @@ if report is None:
     st.markdown("## 🔍 CERA 鑑識儀表板")
     st.markdown(
         "**CERA（Certificate & Evidence Reasoning Agent）**：結合 **憑證深度鑑識**、**敏感表單與跳板掃描**、**品牌官方網域查證** 與 **RapidOCR 跨模態證據推理** 的防釣魚 Agent 系統。\n\n"
-        "- **🎯 內建靶機一鍵實測**：直接載入 `mock_phishing_sites/` 的 5 支高仿真釣魚網頁，自動餵給表單掃描並渲染截圖跑 OCR。\n"
         "- **🌐 即時網址鑑識**：貼上真實可疑連結，自動由無痕沙盒瀏覽器截圖並完成六大鑑識工具與雙階段跨模態推理。\n"
+        "- **🎯 內建靶機一鍵實測**：直接載入 `mock_phishing_sites/` 的 5 支高仿真釣魚網頁，自動餵給表單掃描並渲染截圖跑 OCR。\n"
         "- **💾 離線快照重播**：秒開已保存的真實釣魚案例快照與 OCR 紅框圖。"
     )
     st.stop()
@@ -672,19 +782,20 @@ is_stage2_failed = (report.risk_level == "error") or (report.risk_score is None)
 col_score, col_summary = st.columns([1, 3])
 
 with col_score:
-    css = _risk_class("error" if is_stage2_failed else report.risk_level)
-    icon = _risk_icon("error" if is_stage2_failed else report.risk_level)
-    label = _risk_label("error" if is_stage2_failed else report.risk_level)
-    score_caption = "Stage 2 未執行" if is_stage2_failed else "風險評分"
-    score_display = "N/A" if is_stage2_failed else str(report.risk_score)
-    st.markdown(
-        f'<div class="{css}">'
-        f'<div class="risk-label">{score_caption}</div>'
-        f'<div class="risk-score">{score_display}</div>'
-        f'<div class="risk-level-text">{icon} {label}</div>'
-        f"</div>",
-        unsafe_allow_html=True,
-    )
+    if is_stage2_failed:
+        st.markdown(
+            '<div class="risk-error">'
+            '<div class="risk-label">Stage 2 未執行</div>'
+            '<div class="risk-score">N/A</div>'
+            '<div class="risk-level-text">⚠️ 未順利呼叫 Agent</div>'
+            "</div>",
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown(
+            _render_risk_gauge_html(report.risk_score),
+            unsafe_allow_html=True,
+        )
 
 with col_summary:
     if is_stage2_failed:
