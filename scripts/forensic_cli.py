@@ -6,7 +6,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -17,6 +17,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from backend.schemas import AnalyzeRequest, ForensicReport
+from backend.tools.ssrf_guard import check_url_ssrf, read_response_text_limited
 
 OPENPHISH_FEED_URL = "https://openphish.com/feed.txt"
 SNAPSHOT_DIR = ROOT_DIR / "mock_phishing_sites"
@@ -34,32 +35,53 @@ def _slugify_filename(url: str) -> str:
     return slug[:60] or "site"
 
 
-def _probe_live_url(url: str, timeout: float = 5.0) -> tuple[bool, Optional[str]]:
+def _probe_live_url(
+    url: str, timeout: float = 5.0, max_redirects: int = 8, max_bytes: int = 512 * 1024
+) -> tuple[bool, Optional[str]]:
     """
-    輕量探測目標是否存活（純文字 GET，不執行任何 JS），
+    輕量探測目標是否存活（純文字 GET，不執行任何 JS；含逐跳反 SSRF 檢查與大小上限），
     若回傳 HTTP 200~399 則順便抽出網頁 <title> 供跨模態比對。
     """
+    current_url = url.strip()
+    blocked, _, _ = check_url_ssrf(current_url, allow_private=False)
+    if blocked:
+        return False, None
+
     try:
         with httpx.Client(
-            timeout=timeout, follow_redirects=True, verify=False
+            timeout=timeout, follow_redirects=False, verify=False
         ) as client:
-            resp = client.get(url, headers=PROBE_HEADERS)
-            if not (200 <= resp.status_code < 400):
-                return False, None
-            content_type = resp.headers.get("content-type", "").lower()
-            if "text/html" not in content_type and len(resp.text) < 200:
-                return False, None
+            for _ in range(max_redirects):
+                with client.stream("GET", current_url, headers=PROBE_HEADERS) as resp:
+                    if resp.is_redirect and "location" in resp.headers:
+                        next_url = urljoin(current_url, resp.headers["location"])
+                        hop_blocked, _, _ = check_url_ssrf(next_url, allow_private=False)
+                        if hop_blocked or next_url == current_url:
+                            return False, None
+                        current_url = next_url
+                        continue
+                    if not (200 <= resp.status_code < 400):
+                        return False, None
+                    content_type = resp.headers.get("content-type", "").lower()
+                    body_text = read_response_text_limited(resp, max_bytes=max_bytes)
+                    if "text/html" not in content_type and len(body_text) < 200:
+                        return False, None
 
-            soup = BeautifulSoup(resp.text, "html.parser")
-            title_tag = soup.find("title")
-            page_title = title_tag.get_text(" ", strip=True)[:120] if title_tag else None
-            return True, page_title
+                    soup = BeautifulSoup(body_text, "html.parser")
+                    title_tag = soup.find("title")
+                    page_title = title_tag.get_text(" ", strip=True)[:120] if title_tag else None
+                    return True, page_title
+            return False, None
     except Exception:
         return False, None
 
 
 def _try_playwright_screenshot(url: str) -> Optional[str]:
-    """選配：嘗試使用 Playwright 乾淨無痕環境截圖並回傳 Base64。"""
+    """選配：嘗試使用 Playwright 乾淨無痕環境截圖（含反 SSRF 檢查與 route 攔截）並回傳 Base64。"""
+    blocked, reason, _ = check_url_ssrf(url, allow_private=False, fail_closed_on_dns_error=True)
+    if blocked:
+        print(f"  [略過自動截圖] {reason}")
+        return None
     try:
         from backend.tools.visual_ocr import _capture_with_playwright
 

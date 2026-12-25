@@ -7,7 +7,7 @@ import numpy as np
 from PIL import Image
 
 from backend.schemas import OCRBox, VisualOCRResult
-from backend.tools.domain_tracer import _check_ssrf_blocked
+from backend.tools.ssrf_guard import check_url_ssrf, make_playwright_route_guard
 
 _ocr_engine = None
 
@@ -38,8 +38,10 @@ def _decode_base64_image(b64_str: str) -> np.ndarray:
     return np.array(pil_img)
 
 
-def _capture_with_playwright(url: str, timeout_ms: int = 10000) -> bytes:
-    """選配備援：當前端未提供截圖時，嘗試透過 Playwright 擷取網頁可視畫面。"""
+def _capture_with_playwright(
+    url: str, timeout_ms: int = 10000, allow_private: bool = False
+) -> bytes:
+    """選配備援：當前端未提供截圖時，透過含反 SSRF route 攔截的 Playwright 擷取網頁可視畫面。"""
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as p:
@@ -48,7 +50,10 @@ def _capture_with_playwright(url: str, timeout_ms: int = 10000) -> bytes:
             context = browser.new_context(
                 viewport={"width": 1280, "height": 800},
                 ignore_https_errors=True,
+                accept_downloads=False,
             )
+            if not allow_private:
+                context.route("**/*", make_playwright_route_guard(fail_closed_on_dns_error=True))
             page = context.new_page()
             page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
             page.wait_for_timeout(1200)
@@ -130,12 +135,11 @@ def run_visual_ocr(
             )
     elif enable_playwright_fallback and url:
         target = url.strip() if "://" in url.strip() else f"https://{url.strip()}"
-        host = urlparse(target).hostname or ""
-        blocked, block_reason = _check_ssrf_blocked(host, allow_private=allow_private)
+        blocked, block_reason, _ = check_url_ssrf(target, allow_private=allow_private)
         if blocked:
             return VisualOCRResult(source="none", error=block_reason)
         try:
-            png_bytes = _capture_with_playwright(target)
+            png_bytes = _capture_with_playwright(target, allow_private=allow_private)
             pil_img = Image.open(io.BytesIO(png_bytes)).convert("RGB")
             img_array = np.array(pil_img)
             source = "playwright_fallback"

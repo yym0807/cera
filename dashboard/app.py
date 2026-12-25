@@ -31,6 +31,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from backend.agent.orchestrator import orchestrator
 from backend.schemas import AnalyzeRequest, ForensicReport
+from backend.tools.ssrf_guard import check_url_ssrf
 
 MOCK_DIR = PROJECT_ROOT / "mock_phishing_sites"
 MOCK_SCREENSHOT_DIR = MOCK_DIR / "screenshots"
@@ -279,40 +280,10 @@ def _extract_playwright_error(proc: subprocess.CompletedProcess) -> str:
 
 
 def _is_safe_public_http_url(url: str) -> tuple[bool, str]:
-    """反 SSRF 預檢：僅允許解析為公網 IP 的 http/https 網址啟動無頭瀏覽器截圖。"""
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        return False, f"不支援的協定（{parsed.scheme or '無'}），略過瀏覽器自動截圖"
-
-    host = (parsed.hostname or "").strip().lower()
-    if not host:
-        return False, "網址缺少有效主機名稱"
-    if host == "localhost" or host.endswith((".local", ".internal", ".localhost")):
-        return False, "本機或內網主機受反 SSRF 保護，已略過瀏覽器截圖"
-
-    try:
-        addr_infos = socket.getaddrinfo(host, None)
-    except socket.gaierror:
-        return False, "網域 DNS 解析失敗，無法載入畫面截圖"
-    except Exception as e:
-        return False, f"主機解析異常（{e}）"
-
-    for info in addr_infos:
-        ip_str = info[4][0]
-        try:
-            ip_obj = ipaddress.ip_address(ip_str)
-            if (
-                ip_obj.is_private
-                or ip_obj.is_loopback
-                or ip_obj.is_link_local
-                or ip_obj.is_multicast
-                or ip_obj.is_reserved
-                or ip_obj.is_unspecified
-            ):
-                return False, f"目標解析至非公網位址（{ip_str}），反 SSRF 已攔截瀏覽器截圖"
-        except ValueError:
-            continue
-
+    """反 SSRF 預檢：委派共用 ssrf_guard，僅允許解析為公網 IP 的 http/https 網址啟動無頭瀏覽器截圖。"""
+    blocked, reason, _ = check_url_ssrf(url, allow_private=False, fail_closed_on_dns_error=True)
+    if blocked:
+        return False, reason or "目標網址未通過反 SSRF 檢查，已略過瀏覽器截圖"
     return True, ""
 
 
@@ -384,32 +355,13 @@ def _capture_live_url_to_b64(
         return None, None, None, block_reason
 
     script = (
-        "import ipaddress, json, socket, sys\n"
-        "from urllib.parse import urlparse\n"
+        "import json, sys\n"
         "from playwright.sync_api import sync_playwright\n"
-        "url, out_png, out_meta, out_html, wait_ms = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])\n"
-        "def _is_private_host(host):\n"
-        "    h = (host or '').lower().rstrip('.')\n"
-        "    if not h or h in ('localhost', 'localhost.localdomain') or h.endswith(('.localhost', '.local', '.internal')):\n"
-        "        return True\n"
-        "    try:\n"
-        "        for info in socket.getaddrinfo(h, None):\n"
-        "            ip = ipaddress.ip_address(info[4][0])\n"
-        "            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:\n"
-        "                ip = ip.ipv4_mapped\n"
-        "            if not ip.is_global or ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_unspecified:\n"
-        "                return True\n"
-        "    except Exception:\n"
-        "        return False\n"
-        "    return False\n"
-        "def guard_route(route):\n"
-        "    p = urlparse(route.request.url)\n"
-        "    if p.scheme in ('data', 'blob'):\n"
-        "        route.continue_()\n"
-        "    elif p.scheme not in ('http', 'https') or _is_private_host(p.hostname):\n"
-        "        route.abort()\n"
-        "    else:\n"
-        "        route.continue_()\n"
+        "url, out_png, out_meta, out_html, wait_ms, root_dir = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), sys.argv[6]\n"
+        "if root_dir not in sys.path:\n"
+        "    sys.path.insert(0, root_dir)\n"
+        "from backend.tools.ssrf_guard import make_playwright_route_guard\n"
+        "guard_route = make_playwright_route_guard(fail_closed_on_dns_error=True)\n"
         "with sync_playwright() as p:\n"
         "    browser = p.chromium.launch(\n"
         "        headless=True,\n"
@@ -474,7 +426,7 @@ def _capture_live_url_to_b64(
             out_meta = Path(tmpdir) / "meta.json"
             out_html = Path(tmpdir) / "rendered.html"
             proc = subprocess.run(
-                [sys.executable, "-c", script, url, str(out_png), str(out_meta), str(out_html), str(wait_ms)],
+                [sys.executable, "-c", script, url, str(out_png), str(out_meta), str(out_html), str(wait_ms), str(PROJECT_ROOT)],
                 capture_output=True,
                 text=True,
                 timeout=45,
