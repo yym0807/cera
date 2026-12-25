@@ -25,7 +25,6 @@ from backend.tools import (
     query_ct_logs,
     run_visual_ocr,
     scan_forms,
-    serialize_for_llm,
     trace_domain,
     should_verify_brand,
     verify_brand_official_domain,
@@ -35,6 +34,59 @@ VALID_DYNAMIC_TOOLS = ("ct_logs", "form_scanner", "visual_ocr")
 VALID_RISK_LEVELS = {"safe", "suspicious", "high_risk"}
 VALID_CATEGORIES = {"SSL", "Domain", "Visual_OCR", "Form", "Cross_Modal"}
 VALID_SEVERITIES = {"high", "medium", "low", "info"}
+NON_RETRYABLE_STATUS_CODES = {400, 401, 403}
+
+
+def _is_non_retryable_api_error(exc: Exception) -> bool:
+    """判斷是否為不應重試或繼續呼叫後續 LLM 的 API 錯誤（如 403 權限／政策阻擋）。"""
+    return isinstance(exc, PermissionDeniedError) or (
+        isinstance(exc, APIStatusError)
+        and exc.status_code in NON_RETRYABLE_STATUS_CODES
+    )
+
+
+def _is_brand_non_retryable_error(error_msg: Optional[str]) -> bool:
+    """辨識 brand_verifier 回傳字串中是否包含 400/401/403 LLM 錯誤。"""
+    if not error_msg:
+        return False
+    return error_msg.startswith("LLM 權限阻擋") or any(
+        f"LLM API 異常（HTTP {code}）：" in error_msg
+        for code in NON_RETRYABLE_STATUS_CODES
+    )
+
+
+def _compact_for_llm(model_obj: Any, max_chars: int = 2000) -> dict[str, Any]:
+    """
+    將 Pydantic 模型轉為合法且精簡的 dict 供 Stage 2 Prompt 使用。
+    絕不以截斷 JSON 字串再反序列化的方式處理，避免超長時觸發 JSONDecodeError。
+    """
+    payload: dict[str, Any] = (
+        model_obj.model_dump() if hasattr(model_obj, "model_dump") else dict(model_obj)
+    )
+    if len(json.dumps(payload, ensure_ascii=False)) <= max_chars:
+        return payload
+
+    def _trim_value(val: Any, max_str: int, max_items: int) -> Any:
+        if isinstance(val, str) and len(val) > max_str:
+            return val[:max_str] + "... [已截斷]"
+        if isinstance(val, list):
+            trimmed = [_trim_value(x, max_str, max_items) for x in val[:max_items]]
+            if len(val) > max_items:
+                trimmed.append(f"... [尚有 {len(val) - max_items} 筆略過]")
+            return trimmed
+        if isinstance(val, dict):
+            return {k: _trim_value(v, max_str, max_items) for k, v in val.items()}
+        return val
+
+    # 由寬到嚴逐級裁切欄位，確保始終產出合法 dict
+    compacted: dict[str, Any] = payload
+    for max_str, max_items in ((300, 10), (160, 5), (80, 3)):
+        compacted = _trim_value(payload, max_str=max_str, max_items=max_items)
+        compacted["_truncated"] = True
+        if len(json.dumps(compacted, ensure_ascii=False)) <= max_chars:
+            return compacted
+
+    return compacted
 
 
 def _extract_hidden_dom_text(
@@ -326,8 +378,51 @@ class CERAOrchestrator:
                 chosen.append("form_scanner")
 
             return list(dict.fromkeys(chosen)), reasoning
-        except Exception:
+        except Exception as e:
+            # 遭遇 400/401/403（特別是課程政策 403 阻擋）時立即中止，不可吞掉錯誤繼續打後續 LLM
+            if _is_non_retryable_api_error(e):
+                raise
             return _fallback_plan_tools(req, domain_res, ssl_res)
+
+    def _build_error_report(
+        self,
+        req: AnalyzeRequest,
+        domain_res: DomainTraceResult,
+        ssl_res: SSLInspectionResult,
+        ct_res: Optional[CTLogResult],
+        form_res: Optional[FormScanResult],
+        ocr_res: Optional[VisualOCRResult],
+        traces: list[ToolTraceItem],
+        error_message: str,
+        summary_message: str,
+        brand_res: Optional[BrandVerificationResult] = None,
+    ) -> ForensicReport:
+        """統一組裝 LLM 異常或中止時的降級報告（不輸出假分數，保留已採集的 Stage 1 客觀證據）。"""
+        return ForensicReport(
+            url=req.url,
+            risk_score=None,
+            risk_level="error",
+            stage2_error=error_message,
+            claimed_brand=None,
+            verified_identity=ssl_res.subject_org or ssl_res.subject_cn,
+            brand_identity_mismatch=False,
+            executive_summary=summary_message,
+            evidences=_build_stage1_reference_evidences(
+                domain_res=domain_res,
+                ssl_res=ssl_res,
+                ct_res=ct_res,
+                form_res=form_res,
+                ocr_res=ocr_res,
+                brand_res=brand_res,
+            ),
+            tool_traces=traces,
+            ssl_info=ssl_res,
+            domain_info=domain_res,
+            ct_logs=ct_res,
+            ocr_info=ocr_res,
+            form_info=form_res,
+            brand_verification=brand_res,
+        )
 
     def _run_stage2_verdict(
         self,
@@ -358,8 +453,8 @@ class CERAOrchestrator:
             "requested_url": req.url,
             "source": req.source,
             "stage1_plan_reasoning": plan_reasoning,
-            "domain_info": json.loads(serialize_for_llm(domain_res, max_chars=2000)),
-            "ssl_info": json.loads(serialize_for_llm(ssl_res, max_chars=2000)),
+            "domain_info": _compact_for_llm(domain_res, max_chars=2000),
+            "ssl_info": _compact_for_llm(ssl_res, max_chars=2000),
             "ct_logs": ct_res.model_dump() if ct_res else None,
             "form_info": form_res.model_dump() if form_res else None,
             "brand_verification_summary": (
@@ -430,14 +525,10 @@ class CERAOrchestrator:
 
                     parsed = candidate
                     break
-                except PermissionDeniedError:
-                    # 遭遇課程政策 403 阻擋時立即中止，絕不重試以免重複累計違規次數
-                    raise
-                except APIStatusError as api_err:
-                    if api_err.status_code in {400, 401, 403}:
-                        raise
-                    last_err = api_err
                 except Exception as attempt_err:
+                    if _is_non_retryable_api_error(attempt_err):
+                        # 遭遇課程政策 403 等不可重試錯誤時立即中止，絕不重試以免重複累計違規次數
+                        raise
                     last_err = attempt_err
 
             if parsed is None:
@@ -476,33 +567,20 @@ class CERAOrchestrator:
             )
         except Exception as e:
             # Stage 2 未順利呼叫：絕不輸出 50 分假分數，改回傳 error 狀態並附上 Stage 1 客觀參考證據
-            return ForensicReport(
-                url=req.url,
-                risk_score=None,
-                risk_level="error",
-                stage2_error=str(e),
-                claimed_brand=None,
-                verified_identity=ssl_res.subject_org or ssl_res.subject_cn,
-                brand_identity_mismatch=False,
-                executive_summary=(
+            return self._build_error_report(
+                req=req,
+                domain_res=domain_res,
+                ssl_res=ssl_res,
+                ct_res=ct_res,
+                form_res=form_res,
+                ocr_res=ocr_res,
+                traces=traces,
+                error_message=str(e),
+                summary_message=(
                     "未順利呼叫 Stage 2 跨模態推理 Agent，本次不輸出風險評分。"
                     "已保留第一階段鑑識工具採集的客觀證據作為參考，建議稍後重試。"
                 ),
-                evidences=_build_stage1_reference_evidences(
-                    domain_res=domain_res,
-                    ssl_res=ssl_res,
-                    ct_res=ct_res,
-                    form_res=form_res,
-                    ocr_res=ocr_res,
-                    brand_res=brand_res,
-                ),
-                tool_traces=traces,
-                ssl_info=ssl_res,
-                domain_info=domain_res,
-                ct_logs=ct_res,
-                ocr_info=ocr_res,
-                form_info=form_res,
-                brand_verification=brand_res,
+                brand_res=brand_res,
             )
 
     def analyze(self, req: AnalyzeRequest) -> ForensicReport:
@@ -559,9 +637,27 @@ class CERAOrchestrator:
         traces.append(ssl_trace)
 
         # === Stage 1C：由 Agent 自主規劃動態進階工具 ===
-        selected_tools, plan_reasoning = self._plan_dynamic_tools(
-            req, domain_res, ssl_res
-        )
+        try:
+            selected_tools, plan_reasoning = self._plan_dynamic_tools(
+                req, domain_res, ssl_res
+            )
+        except Exception as e:
+            if _is_non_retryable_api_error(e):
+                return self._build_error_report(
+                    req=req,
+                    domain_res=domain_res,
+                    ssl_res=ssl_res,
+                    ct_res=None,
+                    form_res=None,
+                    ocr_res=None,
+                    traces=traces,
+                    error_message=f"Stage 1 規劃遭遇 LLM 不可重試錯誤（已立即中止後續呼叫）：{e}",
+                    summary_message=(
+                        "呼叫 LLM API 時遭遇權限或請求錯誤（例如 403 阻擋），已立即中止後續階段呼叫，"
+                        "本次不輸出風險評分，僅保留 Stage 1A/1B 客觀證據。"
+                    ),
+                )
+            raise
 
         ct_res: Optional[CTLogResult] = None
         form_res: Optional[FormScanResult] = None
@@ -690,6 +786,22 @@ class CERAOrchestrator:
                 llm_client=self._get_llm(),
             )
             traces.append(brand_trace)
+            if _is_brand_non_retryable_error(brand_res.error):
+                return self._build_error_report(
+                    req=req,
+                    domain_res=domain_res,
+                    ssl_res=ssl_res,
+                    ct_res=ct_res,
+                    form_res=form_res,
+                    ocr_res=ocr_res,
+                    traces=traces,
+                    error_message=f"Stage 1D 品牌查證遭遇 LLM 不可重試錯誤（已立即中止 Stage 2）：{brand_res.error}",
+                    summary_message=(
+                        "品牌查證呼叫 LLM API 時遭遇權限或請求錯誤（例如 403 阻擋），已立即中止 Stage 2 推理，"
+                        "本次不輸出風險評分，僅保留已採集之 Stage 1 客觀證據。"
+                    ),
+                    brand_res=brand_res,
+                )
         else:
             traces.append(
                 ToolTraceItem(
