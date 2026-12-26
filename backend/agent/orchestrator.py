@@ -146,7 +146,10 @@ def _fallback_plan_tools(
     return selected, "Stage 1 規劃降級為規則引擎自動排程"
 
 
-def _sanitize_evidences(raw_evidences: Any) -> list[EvidenceItem]:
+def _sanitize_evidences(
+    raw_evidences: Any,
+    allow_visual_ocr: bool = True,
+) -> list[EvidenceItem]:
     """清洗 LLM 回傳的證據陣列，確保 category 與 severity 符合 schemas.py 限制。"""
     cleaned: list[EvidenceItem] = []
     if not isinstance(raw_evidences, list):
@@ -157,6 +160,8 @@ def _sanitize_evidences(raw_evidences: Any) -> list[EvidenceItem]:
             continue
         category = str(item.get("category", "Cross_Modal"))
         if category not in VALID_CATEGORIES:
+            category = "Cross_Modal"
+        if category == "Visual_OCR" and not allow_visual_ocr:
             category = "Cross_Modal"
 
         severity = str(item.get("severity", "info")).lower()
@@ -545,7 +550,11 @@ class CERAOrchestrator:
                     else ("suspicious" if risk_score >= 40 else "safe")
                 )
 
-            evidences = _sanitize_evidences(parsed.get("evidences", []))
+            has_ocr = bool(ocr_res is not None and ocr_res.source != "none")
+            evidences = _sanitize_evidences(
+                parsed.get("evidences", []),
+                allow_visual_ocr=has_ocr,
+            )
 
             return ForensicReport(
                 url=req.url,

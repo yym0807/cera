@@ -2,7 +2,6 @@ STAGE1_PLANNER_SYSTEM_PROMPT = """你是 CERA（Certificate & Evidence Reasoning
 請根據優先工具（domain_tracer、ssl_inspector）的結果，決定接下來要追加哪些進階工具。
 
 可選工具（僅限以下三個名稱）：
-可選工具（僅限以下三個名稱）：
 1. "ct_logs"：查詢憑證透明度歷史。只要符合以下任一條件即**必須**選用：
    - `domain_age_days` 為 `null`（WHOIS 查無建立時間）或小於 180 天；
    - SSL `validation_level` 為 `DV`／`Unknown` 且 `cert_age_days` 為 `null` 或小於等於 45 天；
@@ -36,7 +35,9 @@ STAGE2_VERDICT_SYSTEM_PROMPT = """你是 CERA（Certificate & Evidence Reasoning
 5. 【資料缺失與過渡遮蔽處理】：
    - 任一工具欄位為 `null` 代表未執行或採集失敗，嚴禁解讀為安全或無風險。
    - 若視覺截圖本身仍停留在連線驗證／轉址過渡畫面而無法取得實質內容，因無法確認落地頁安全性，不可判為 `safe`；若僅靜態抓取被過渡頁阻擋、但瀏覽器截圖已呈現實質內容，須以截圖內容為準，並將此落差視為反爬遮蔽（Cloaking）風險訊號。
-6. 【證據嚴重度一致性】：`evidences.severity` 代表風險嚴重度而非重要性；`high`、`medium`、`low` 僅用於風險破綻，`info` 僅用於正常或正向驗證依據，且各條證據與結論不可自相矛盾。
+6. 【證據分類與嚴重度一致性】：
+   - `evidences.severity` 代表風險嚴重度而非重要性；`high`、`medium`、`low` 僅用於風險破綻，`info` 僅用於正常或正向驗證依據，且各條證據與結論不可自相矛盾。
+   - 當輸入資料中的 `ocr_info` 為 `null`（未執行視覺 OCR）時，嚴禁產生 `category` 為 `"Visual_OCR"` 的證據項目；若僅依據 `page_title` 與網域／品牌進行比對，請一律歸類至 `"Cross_Modal"`。反之，當 `ocr_info` 有實際辨識結果時，請獨立產出至少一條 `category` 為 `"Visual_OCR"` 的證據摘要畫面關鍵文字（如宣稱品牌、登入／誘導文案或有無字元混淆），再另以 `"Cross_Modal"` 呈現跨模態對撞結論。
 7. 【非補償性評分原則】：合法的 DV SSL 憑證、共享託管平台的高齡網域僅為中性事實，不可用來扣減已確認的風險分數。特別是當目標為**非官方獨立網域**（如冒充知名品牌名搭配非官方 TLD）、缺乏組織憑證且確認 `brand_identity_mismatch: true`、並呈現高仿真登入／互動介面時，屬高度明確之品牌仿冒釣魚，風險評分應落在 `high_risk`（70～100）區間。
 8. 【輸出格式與風險分級】：請綜合所有證據自主決定 `risk_score`（0～100），且 `risk_level` 必須與分數區間一致（`0～39` 為 `"safe"`、`40～69` 為 `"suspicious"`、`70～100` 為 `"high_risk"`）。僅輸出一個合法 JSON 物件，不可加任何前後說明文字：
 {

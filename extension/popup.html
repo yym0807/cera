@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CERA 網站鑑識助手</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="header">
+    <div class="brand">
+      <span class="brand-logo">🔍</span>
+      <div>
+        <div class="brand-title">CERA 鑑識助手</div>
+        <div class="brand-sub">跨模態憑證與釣魚推理</div>
+      </div>
+    </div>
+    <div id="api-status" class="api-pill api-checking">檢查後端中…</div>
+  </header>
+
+  <div class="url-bar" id="current-url" title="">讀取網址中…</div>
+
+  <main class="main">
+    <!-- 狀態 1：不支援的分頁 -->
+    <section id="view-unsupported" class="card center hidden">
+      <div class="state-icon">🚫</div>
+      <div class="state-title">此分頁無法執行鑑識</div>
+      <p class="muted">僅支援審查 <code>http://</code> 或 <code>https://</code> 網頁。</p>
+    </section>
+
+    <!-- 狀態 2：待命 -->
+    <section id="view-idle" class="card center hidden">
+      <p class="idle-desc">
+        點擊下方按鈕，於本機執行憑證鑑識、網域追蹤、表單掃描、RapidOCR 視覺辨識與跨模態推理。
+      </p>
+      <button id="btn-start" class="btn btn-primary full-width">🚀 開始鑑識此網頁</button>
+      <p class="privacy-note">🔒 隱私保護：僅在點擊後擷取畫面，並自動清除表單輸入值</p>
+    </section>
+
+    <!-- 狀態 3：背景分析中 -->
+    <section id="view-analyzing" class="card center hidden">
+      <div class="spinner"></div>
+      <div class="state-title">CERA 雙階段鑑識分析中…</div>
+      <div id="elapsed-text" class="elapsed">已耗時 0 秒</div>
+      <p class="muted">可隨時關閉此視窗，背景將持續完成並於圖示角標顯示分數。</p>
+      <button id="btn-cancel" class="btn btn-secondary" style="margin-top: 10px;">✖ 取消分析</button>
+    </section>
+
+    <!-- 狀態 4：網路／API 連線失敗 -->
+    <section id="view-error" class="card center hidden">
+      <div class="state-icon">⚠️</div>
+      <div class="state-title">鑑識請求失敗</div>
+      <p id="error-message" class="error-box"></p>
+      <button id="btn-retry-err" class="btn btn-primary full-width">🔄 重新嘗試</button>
+    </section>
+
+    <!-- 狀態 5：鑑識報告結果 -->
+    <section id="view-report" class="hidden">
+      <!-- 4 級橫向光譜色條卡片 -->
+      <div id="score-card" class="card score-card">
+        <div class="score-top">
+          <div>
+            <div class="score-caption">風險評分（0–100）</div>
+            <div id="score-number" class="score-number">--</div>
+          </div>
+          <div id="tier-badge" class="tier-badge">--</div>
+        </div>
+
+        <div id="spectrum-wrap" class="spectrum-wrap">
+          <div class="spectrum-track">
+            <div class="seg seg-safe"></div>
+            <div class="seg seg-mild"></div>
+            <div class="seg seg-high"></div>
+            <div class="seg seg-crit"></div>
+            <div id="spectrum-marker" class="spectrum-marker"></div>
+          </div>
+          <div class="spectrum-ticks">
+            <span>0</span>
+            <span style="left:30%">30</span>
+            <span style="left:55%">55</span>
+            <span style="left:75%">75</span>
+            <span style="left:100%">100</span>
+          </div>
+        </div>
+
+        <div id="stage2-error-box" class="error-box hidden"></div>
+      </div>
+
+      <!-- 品牌對撞警報 -->
+      <div id="mismatch-banner" class="mismatch-banner hidden">
+        ⚠️ <strong>跨模態身分對撞異常</strong>：網頁宣稱品牌與 SSL／網域真實身分不符！
+      </div>
+
+      <!-- 風險摘要 -->
+      <div class="card">
+        <div class="section-title">風險摘要</div>
+        <p id="executive-summary" class="summary-text"></p>
+      </div>
+
+      <!-- 身分對照卡 -->
+      <div class="identity-grid">
+        <div class="card mini-card">
+          <div class="mini-label">宣稱品牌（視覺／標題）</div>
+          <div id="claimed-brand" class="mini-value">—</div>
+        </div>
+        <div class="card mini-card">
+          <div class="mini-label">驗證真實身分（SSL／網域）</div>
+          <div id="verified-identity" class="mini-value">—</div>
+        </div>
+      </div>
+
+      <!-- 關鍵技術指標快覽 -->
+      <div class="metrics-grid">
+        <div class="metric-box">
+          <div class="metric-label">SSL 等級</div>
+          <div id="m-ssl" class="metric-val">—</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-label">網域年齡</div>
+          <div id="m-age" class="metric-val">—</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-label">表單／敏感</div>
+          <div id="m-form" class="metric-val">—</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-label">OCR 區塊</div>
+          <div id="m-ocr" class="metric-val">—</div>
+        </div>
+      </div>
+
+      <!-- 證據鏈 -->
+      <div class="card">
+        <div class="section-title">鑑識證據鏈（<span id="evidence-count">0</span>）</div>
+        <div id="evidences-list" class="evidences-list"></div>
+      </div>
+
+      <!-- 底部操作列 -->
+      <div id="action-feedback" class="feedback hidden"></div>
+      <div class="actions-row">
+        <button id="btn-reanalyze" class="btn btn-secondary">🔄 重測</button>
+        <button id="btn-export-json" class="btn btn-secondary">📥 JSON</button>
+        <button id="btn-open-dashboard" class="btn btn-primary">📊 存入並開儀表板</button>
+      </div>
+    </section>
+  </main>
+
+  <script src="popup.js"></script>
+</body>
+</html>

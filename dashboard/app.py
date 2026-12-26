@@ -540,6 +540,23 @@ if "screenshot_b64" not in st.session_state:
 if "live_url_input" not in st.session_state:
     st.session_state.live_url_input = ""
 
+# 支援從 Chrome 擴充功能透過 ?snapshot=<filename>.json 直接載入對應離線快照
+q_snap = st.query_params.get("snapshot")
+if (
+    isinstance(q_snap, str)
+    and q_snap.endswith(".json")
+    and Path(q_snap).name == q_snap
+    and st.session_state.get("_loaded_query_snapshot") != q_snap
+):
+    snap_file = MOCK_DIR / q_snap
+    if snap_file.exists():
+        try:
+            raw_data = json.loads(snap_file.read_text(encoding="utf-8"))
+            st.session_state.report = ForensicReport.model_validate(raw_data["report"])
+            st.session_state["screenshot_b64"] = raw_data.get("screenshot_base64")
+            st.session_state["_loaded_query_snapshot"] = q_snap
+        except Exception as e:
+            st.warning(f"自動載入快照失敗：{e}")
 
 # ── 側邊欄：三模式切換 ───────────────────────────────────
 st.sidebar.title("🔍 CERA")

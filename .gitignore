@@ -12,10 +12,13 @@ certs/*.pem
 certs/*.key
 certs/*.cer
 
-# 測試與暫存截圖
+# 測試與暫存截圖／快照
 *.png
 *.jpg
+*.jpeg
 !extension/icons/*.png
+mock_phishing_sites/*.json
+!mock_phishing_sites/demo_*.json
 temp/
 logs/
 old/
