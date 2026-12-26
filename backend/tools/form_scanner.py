@@ -7,7 +7,11 @@ import tldextract
 from bs4 import BeautifulSoup
 
 from backend.schemas import FormScanResult
-from backend.tools.domain_tracer import _check_ssrf_blocked
+from backend.tools.ssrf_guard import (
+    DEFAULT_MAX_HTML_BYTES,
+    check_url_ssrf,
+    read_response_text_limited,
+)
 
 # 密碼欄位關鍵字
 PASSWORD_KEYWORDS = re.compile(
@@ -87,13 +91,9 @@ def scan_forms(
     if not base_host:
         return FormScanResult(error=f"無法解析有效的目標網址: {url}")
 
-    # 若未直接傳入 HTML 快照，則先做協定白名單與逐跳反 SSRF 檢查再抓取原始碼
+    # 若未直接傳入 HTML 快照，則先做協定白名單與逐跳反 SSRF 檢查，並限制回應大小避免耗盡記憶體
     if html_content is None:
-        if parsed_base.scheme.lower() not in {"http", "https"}:
-            reason = f"SSRF 防護攔截：僅允許 http/https 協定（收到 {parsed_base.scheme or '無'}）"
-            return FormScanResult(suspicious_signals=[reason], error=reason)
-
-        blocked, block_reason = _check_ssrf_blocked(base_host, allow_private=allow_private)
+        blocked, block_reason, _ = check_url_ssrf(target_url, allow_private=allow_private)
         if blocked:
             return FormScanResult(
                 suspicious_signals=[block_reason or "SSRF 防護攔截"],
@@ -110,28 +110,26 @@ def scan_forms(
         try:
             with httpx.Client(follow_redirects=False, timeout=timeout, verify=False) as client:
                 for _ in range(max_redirects):
-                    resp = client.get(target_url, headers=headers)
-                    if resp.is_redirect and "location" in resp.headers:
-                        next_url = urljoin(target_url, resp.headers["location"])
-                        parsed_next = urlparse(next_url)
-                        if parsed_next.scheme.lower() not in {"http", "https"}:
-                            reason = f"SSRF 防護攔截：跳轉目標使用非法協定 ({parsed_next.scheme or '無'})"
-                            return FormScanResult(suspicious_signals=[reason], error=reason)
-                        hop_blocked, hop_reason = _check_ssrf_blocked(
-                            parsed_next.hostname or "", allow_private=allow_private
-                        )
-                        if hop_blocked:
-                            return FormScanResult(
-                                suspicious_signals=[hop_reason or "SSRF 防護攔截"],
-                                error=hop_reason,
+                    with client.stream("GET", target_url, headers=headers) as resp:
+                        if resp.is_redirect and "location" in resp.headers:
+                            next_url = urljoin(target_url, resp.headers["location"])
+                            hop_blocked, hop_reason, _ = check_url_ssrf(
+                                next_url, allow_private=allow_private
                             )
-                        if next_url == target_url:
-                            return FormScanResult(error="偵測到自我轉址迴圈，未能取得落地頁內容")
-                        target_url = next_url
-                        continue
-                    html_content = resp.text
-                    target_url = str(resp.url)
-                    break
+                            if hop_blocked:
+                                return FormScanResult(
+                                    suspicious_signals=[hop_reason or "SSRF 防護攔截"],
+                                    error=hop_reason,
+                                )
+                            if next_url == target_url:
+                                return FormScanResult(error="偵測到自我轉址迴圈，未能取得落地頁內容")
+                            target_url = next_url
+                            continue
+                        html_content = read_response_text_limited(
+                            resp, max_bytes=DEFAULT_MAX_HTML_BYTES
+                        )
+                        target_url = str(resp.url)
+                        break
         except httpx.TimeoutException:
             return FormScanResult(error=f"網頁抓取逾時（超過 {timeout} 秒）")
         except Exception as e:

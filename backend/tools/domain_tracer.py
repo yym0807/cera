@@ -11,6 +11,10 @@ import tldextract
 import whois
 
 from backend.schemas import DomainTraceResult
+from backend.tools.ssrf_guard import (
+    check_ssrf_blocked as _check_ssrf_blocked,
+    check_url_ssrf,
+)
 
 # 常見高風險／免洗濫用 TLD（可依台灣與國際詐騙趨勢持續擴充）
 HIGH_RISK_TLDS = {
@@ -100,43 +104,6 @@ def _normalize_url(raw_url: str) -> str:
     if "://" not in target:
         target = f"https://{target}"
     return target
-
-
-def _check_ssrf_blocked(hostname: str, allow_private: bool = False) -> tuple[bool, Optional[str]]:
-    if allow_private or not hostname:
-        return False, None
-
-    lower_host = hostname.lower().rstrip(".")
-    if lower_host in {"localhost", "localhost.localdomain"} or lower_host.endswith(
-        (".localhost", ".local", ".internal")
-    ):
-        return True, f"SSRF 防護攔截：禁止連線至本機或內網位址 ({hostname})"
-
-    try:
-        addr_infos = socket.getaddrinfo(hostname, None)
-    except socket.gaierror:
-        return False, None
-
-    for info in addr_infos:
-        ip_str = info[4][0]
-        try:
-            ip_obj = ipaddress.ip_address(ip_str)
-            if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
-                ip_obj = ip_obj.ipv4_mapped
-            if (
-                not ip_obj.is_global
-                or ip_obj.is_private
-                or ip_obj.is_loopback
-                or ip_obj.is_link_local
-                or ip_obj.is_multicast
-                or ip_obj.is_reserved
-                or ip_obj.is_unspecified
-            ):
-                return True, f"SSRF 防護攔截：目標 {hostname} 解析為受保護的非公網 IP ({ip_str})"
-        except ValueError:
-            continue
-
-    return False, None
 
 
 def _analyze_url_signals(url: str, ext: tldextract.ExtractResult) -> list[str]:
@@ -259,36 +226,18 @@ def trace_domain(
     normalized = _normalize_url(url)
     parsed_init = urlparse(normalized)
 
-    if parsed_init.scheme.lower() not in {"http", "https"}:
+    # 初始網址協定與反 SSRF 檢查
+    init_blocked, init_reason, _ = check_url_ssrf(normalized, allow_private=allow_private)
+    if init_blocked:
         return DomainTraceResult(
             original_url=url,
             final_url=normalized,
             redirect_chain=[normalized],
             ssrf_blocked=True,
-            error=f"SSRF 防護攔截：僅允許 http/https 協定（收到 {parsed_init.scheme or '無'}）",
+            error=init_reason,
         )
 
-    init_host = parsed_init.hostname or ""
-
-    if not init_host:
-        return DomainTraceResult(
-            original_url=url,
-            final_url=url,
-            error=f"無法解析有效的網域名稱: {url}",
-        )
-
-    # 初始網址反 SSRF 檢查
-    blocked, block_reason = _check_ssrf_blocked(init_host, allow_private=allow_private)
-    if blocked:
-        return DomainTraceResult(
-            original_url=url,
-            final_url=normalized,
-            redirect_chain=[normalized],
-            ssrf_blocked=True,
-            error=block_reason,
-        )
-
-    # 手動逐跳追蹤 HTTP Redirect，防止「合法短網址 -> 跳轉至內網 IP」的 SSRF 繞過
+    # 手動逐跳追蹤 HTTP Redirect（使用 stream 不下載完整 body），防止短網址跳轉至內網 IP 的 SSRF 繞過
     current_url = normalized
     redirect_chain: list[str] = [current_url]
     trace_error: Optional[str] = None
@@ -304,40 +253,28 @@ def trace_domain(
         # 停用憑證驗證以確保即使目標憑證過期／自簽，仍能完整追蹤跳轉目的地
         with httpx.Client(follow_redirects=False, timeout=timeout, verify=False) as client:
             for _ in range(max_redirects):
-                resp = client.get(current_url, headers=headers)
-                if resp.is_redirect and "location" in resp.headers:
-                    next_url = urljoin(current_url, resp.headers["location"])
-                    parsed_next = urlparse(next_url)
-                    if parsed_next.scheme.lower() not in {"http", "https"}:
-                        redirect_chain.append(next_url)
-                        return DomainTraceResult(
-                            original_url=url,
-                            final_url=next_url,
-                            redirect_chain=redirect_chain,
-                            ssrf_blocked=True,
-                            error=f"SSRF 防護攔截：跳轉目標使用非法協定 ({parsed_next.scheme or '無'})",
+                with client.stream("GET", current_url, headers=headers) as resp:
+                    if resp.is_redirect and "location" in resp.headers:
+                        next_url = urljoin(current_url, resp.headers["location"])
+                        hop_blocked, hop_reason, _ = check_url_ssrf(
+                            next_url, allow_private=allow_private
                         )
-                    next_host = parsed_next.hostname or ""
+                        if hop_blocked:
+                            redirect_chain.append(next_url)
+                            return DomainTraceResult(
+                                original_url=url,
+                                final_url=next_url,
+                                redirect_chain=redirect_chain,
+                                ssrf_blocked=True,
+                                error=hop_reason,
+                            )
 
-                    hop_blocked, hop_reason = _check_ssrf_blocked(
-                        next_host, allow_private=allow_private
-                    )
-                    if hop_blocked:
                         redirect_chain.append(next_url)
-                        return DomainTraceResult(
-                            original_url=url,
-                            final_url=next_url,
-                            redirect_chain=redirect_chain,
-                            ssrf_blocked=True,
-                            error=hop_reason,
-                        )
-
-                    redirect_chain.append(next_url)
-                    if next_url == current_url:
+                        if next_url == current_url:
+                            break
+                        current_url = next_url
+                    else:
                         break
-                    current_url = next_url
-                else:
-                    break
     except httpx.TimeoutException:
         trace_error = f"HTTP 連線逾時（超過 {timeout} 秒）"
     except httpx.RequestError as e:

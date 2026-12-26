@@ -9,6 +9,7 @@ from cryptography import x509
 from cryptography.x509.oid import NameOID
 
 from backend.schemas import SSLInspectionResult
+from backend.tools.ssrf_guard import ALLOWED_SCHEMES, resolve_and_check_host
 
 
 def _extract_hostname_and_port(url_or_host: str) -> tuple[str, int]:
@@ -58,8 +59,9 @@ def _fetch_der_certificate(
     timeout: float,
     verify: bool,
     force_tls12: bool = False,
+    connect_host: Optional[str] = None,
 ) -> bytes:
-    """建立 TLS 連線並取得二進位 DER 格式憑證，支援 TLS 1.2 降級相容。"""
+    """建立 TLS 連線並取得二進位 DER 格式憑證，支援 TLS 1.2 降級相容與已驗證 IP 連線（防 DNS Rebinding）。"""
     if verify:
         ctx = ssl.create_default_context()
     else:
@@ -74,7 +76,8 @@ def _fetch_der_certificate(
     if force_tls12:
         ctx.maximum_version = ssl.TLSVersion.TLSv1_2
 
-    with socket.create_connection((hostname, port), timeout=timeout) as sock:
+    target_addr = connect_host or hostname
+    with socket.create_connection((target_addr, port), timeout=timeout) as sock:
         with ctx.wrap_socket(sock, server_hostname=hostname) as ssock:
             der_cert = ssock.getpeercert(binary_form=True)
             if not der_cert:
@@ -82,11 +85,23 @@ def _fetch_der_certificate(
             return der_cert
 
 
-def inspect_ssl(url_or_host: str, timeout: float = 5.0) -> SSLInspectionResult:
+def inspect_ssl(
+    url_or_host: str, timeout: float = 5.0, allow_private: bool = False
+) -> SSLInspectionResult:
     """
     手法 1：SSL 憑證深度鑑識工具。
     解析憑證鏈有效性、簽發年齡、DV/OV/EV 組織欄位與 SAN 清單。
     """
+    raw_target = (url_or_host or "").strip()
+    if "://" in raw_target:
+        scheme = (urlparse(raw_target).scheme or "").lower()
+        if scheme not in ALLOWED_SCHEMES:
+            return SSLInspectionResult(
+                hostname="",
+                has_https=False,
+                error=f"SSRF 防護攔截：僅允許 http/https 協定（收到 {scheme or '無'}）",
+            )
+
     hostname, port = _extract_hostname_and_port(url_or_host)
     if not hostname:
         return SSLInspectionResult(
@@ -94,6 +109,18 @@ def inspect_ssl(url_or_host: str, timeout: float = 5.0) -> SSLInspectionResult:
             has_https=False,
             error=f"無法解析有效的網域名稱: {url_or_host}",
         )
+
+    blocked, block_reason, safe_ips = resolve_and_check_host(
+        hostname, allow_private=allow_private
+    )
+    if blocked:
+        return SSLInspectionResult(
+            hostname=hostname,
+            has_https=False,
+            error=block_reason,
+        )
+    # 若已成功解析出公網 IP，後續 TCP 連線直接使用該 IP（SNI 仍維持原 hostname）以避免 DNS Rebinding
+    connect_host = safe_ips[0] if safe_ips else None
 
     der_cert: Optional[bytes] = None
     is_valid_chain = False
@@ -103,7 +130,12 @@ def inspect_ssl(url_or_host: str, timeout: float = 5.0) -> SSLInspectionResult:
     for tls12 in (False, True):
         try:
             der_cert = _fetch_der_certificate(
-                hostname, port, timeout, verify=True, force_tls12=tls12
+                hostname,
+                port,
+                timeout,
+                verify=True,
+                force_tls12=tls12,
+                connect_host=connect_host,
             )
             is_valid_chain = True
             verify_error = None
@@ -148,7 +180,12 @@ def inspect_ssl(url_or_host: str, timeout: float = 5.0) -> SSLInspectionResult:
         for tls12 in (False, True):
             try:
                 der_cert = _fetch_der_certificate(
-                    hostname, port, timeout, verify=False, force_tls12=tls12
+                    hostname,
+                    port,
+                    timeout,
+                    verify=False,
+                    force_tls12=tls12,
+                    connect_host=connect_host,
                 )
                 break
             except Exception as fallback_err:
