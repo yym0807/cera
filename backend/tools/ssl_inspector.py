@@ -59,7 +59,7 @@ def _fetch_der_certificate(
     timeout: float,
     verify: bool,
     force_tls12: bool = False,
-    connect_host: Optional[str] = None,
+    connect_hosts: Optional[list[str]] = None,
 ) -> bytes:
     """建立 TLS 連線並取得二進位 DER 格式憑證，支援 TLS 1.2 降級相容與已驗證 IP 連線（防 DNS Rebinding）。"""
     if verify:
@@ -76,8 +76,19 @@ def _fetch_der_certificate(
     if force_tls12:
         ctx.maximum_version = ssl.TLSVersion.TLSv1_2
 
-    target_addr = connect_host or hostname
-    with socket.create_connection((target_addr, port), timeout=timeout) as sock:
+    targets = connect_hosts if connect_hosts else [hostname]
+    last_err: Optional[Exception] = None
+    sock = None
+    for addr in targets:
+        try:
+            sock = socket.create_connection((addr, port), timeout=timeout)
+            break
+        except OSError as e:
+            last_err = e
+    if sock is None:
+        raise last_err or OSError(f"無法連線至 {hostname}:{port}")
+
+    with sock:
         with ctx.wrap_socket(sock, server_hostname=hostname) as ssock:
             der_cert = ssock.getpeercert(binary_form=True)
             if not der_cert:
@@ -120,7 +131,7 @@ def inspect_ssl(
             error=block_reason,
         )
     # 若已成功解析出公網 IP，後續 TCP 連線直接使用該 IP（SNI 仍維持原 hostname）以避免 DNS Rebinding
-    connect_host = safe_ips[0] if safe_ips else None
+    connect_hosts = safe_ips or None
 
     der_cert: Optional[bytes] = None
     is_valid_chain = False
@@ -135,7 +146,7 @@ def inspect_ssl(
                 timeout,
                 verify=True,
                 force_tls12=tls12,
-                connect_host=connect_host,
+                connect_hosts=connect_hosts,
             )
             is_valid_chain = True
             verify_error = None
@@ -185,7 +196,7 @@ def inspect_ssl(
                     timeout,
                     verify=False,
                     force_tls12=tls12,
-                    connect_host=connect_host,
+                    connect_hosts=connect_hosts,
                 )
                 break
             except Exception as fallback_err:
