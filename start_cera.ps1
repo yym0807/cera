@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$Reload,
     [string]$EnvName = "trustlens"
 )
