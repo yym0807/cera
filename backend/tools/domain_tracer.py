@@ -106,7 +106,11 @@ def _normalize_url(raw_url: str) -> str:
     return target
 
 
-def _analyze_url_signals(url: str, ext: tldextract.ExtractResult) -> list[str]:
+def _analyze_url_signals(
+    url: str,
+    ext: tldextract.ExtractResult,
+    is_initial_redirect_source: bool = False,
+) -> list[str]:
     """萃取 URL 結構與網域層級的疑似混淆／釣魚特徵。"""
     signals: list[str] = []
     parsed = urlparse(url)
@@ -143,9 +147,15 @@ def _analyze_url_signals(url: str, ext: tldextract.ExtractResult) -> list[str]:
     sub_and_path = f"{ext.subdomain}.{parsed.path}".lower()
     for brand in IMPERSONATED_BRANDS:
         if brand in sub_and_path and brand != reg_domain:
-            signals.append(
-                f"網址子網域或路徑包含品牌關鍵字 '{brand}'，但實際註冊主網域為 '{ext.top_domain_under_public_suffix}'"
-            )
+            if is_initial_redirect_source:
+                signals.append(
+                    f"[初始轉址來源] 原始網址子網域或路徑包含品牌關鍵字 '{brand}'"
+                    f"（來源主網域為 '{ext.top_domain_under_public_suffix}'），請以最終落地網域作為主要身分依據"
+                )
+            else:
+                signals.append(
+                    f"網址子網域或路徑包含品牌關鍵字 '{brand}'，但實際註冊主網域為 '{ext.top_domain_under_public_suffix}'"
+                )
             break
 
     # 7. 免費／共享公有託管平台（LOTS）偵測
@@ -153,10 +163,16 @@ def _analyze_url_signals(url: str, ext: tldextract.ExtractResult) -> list[str]:
     host_lower = hostname.lower()
     for platform in SHARED_HOSTING_DOMAINS:
         if reg_full == platform or host_lower == platform or host_lower.endswith(f".{platform}"):
-            signals.append(
-                f"託管於共享／免費公有平台（{platform}）："
-                "網域年齡、萬用 SSL 憑證與 CT Logs 僅代表平台本身，無法證明子網域內容之品牌真實性"
-            )
+            if is_initial_redirect_source:
+                signals.append(
+                    f"[初始轉址來源] 原始連結來自共享／免費公有平台（{platform}），"
+                    "目前已跳轉至最終落地網域；以下 WHOIS 網齡、SSL 憑證與 CT Logs 反映的是最終落地網域本身"
+                )
+            else:
+                signals.append(
+                    f"託管於共享／免費公有平台（{platform}）："
+                    "網域年齡、萬用 SSL 憑證與 CT Logs 僅代表平台本身，無法證明子網域內容之品牌真實性"
+                )
             break
 
     # 8. URL 主機名與路徑是否夾雜非 ASCII 異質字元混排
@@ -167,6 +183,45 @@ def _analyze_url_signals(url: str, ext: tldextract.ExtractResult) -> list[str]:
         )
 
     return signals
+
+
+def build_url_signals(
+    original_url: str,
+    final_url: str,
+    redirect_chain: list[str],
+    page_title: Optional[str] = None,
+) -> list[str]:
+    """彙整初始網址與最終落點網址的混淆訊號（區分跨網域跳轉起點與落點，避免 LOTS 訊號外溢）。"""
+    normalized = _normalize_url(original_url)
+    final_norm = _normalize_url(final_url) if final_url else normalized
+    init_ext = tldextract.extract(normalized)
+    ext = tldextract.extract(final_norm)
+
+    init_reg = (init_ext.top_domain_under_public_suffix or "").lower()
+    final_reg = (ext.top_domain_under_public_suffix or "").lower()
+    cross_domain_redirect = bool(init_reg and final_reg and init_reg != final_reg)
+
+    raw_signals = _analyze_url_signals(
+        normalized, init_ext, is_initial_redirect_source=cross_domain_redirect
+    ) + _analyze_url_signals(
+        final_norm, ext, is_initial_redirect_source=False
+    )
+
+    if len(redirect_chain) > 2:
+        raw_signals.append(f"偵測到多層跳轉（共 {len(redirect_chain) - 1} 次轉址）")
+    if cross_domain_redirect:
+        raw_signals.append(
+            f"跨網域轉址：從 '{init_ext.top_domain_under_public_suffix}' 跳轉至 '{ext.top_domain_under_public_suffix}'"
+        )
+
+    if page_title:
+        title_obfuscated = detect_mixed_script_obfuscation(page_title)
+        if title_obfuscated:
+            raw_signals.append(
+                f"網頁標題包含異質字元混排混淆（{', '.join(title_obfuscated[:3])}），疑似規避關鍵字審查"
+            )
+
+    return list(dict.fromkeys(raw_signals))
 
 
 def _parse_whois_creation_date(raw_date) -> Optional[datetime]:
@@ -284,28 +339,13 @@ def trace_domain(
     ext = tldextract.extract(final_url)
     registered_domain = ext.top_domain_under_public_suffix or (urlparse(final_url).hostname or "")
 
-    # 彙整初始網址與最終落點網址的混淆訊號（去重並保持順序）
-    init_ext = tldextract.extract(normalized)
-    raw_signals = _analyze_url_signals(normalized, init_ext) + _analyze_url_signals(
-        final_url, ext
+    # 彙整初始網址與最終落點網址的混淆訊號（區分跨網域跳轉起點與落點）
+    dedup_signals = build_url_signals(
+        original_url=normalized,
+        final_url=final_url,
+        redirect_chain=redirect_chain,
+        page_title=page_title,
     )
-    if len(redirect_chain) > 2:
-        raw_signals.append(f"偵測到多層跳轉（共 {len(redirect_chain) - 1} 次轉址）")
-    if init_ext.top_domain_under_public_suffix and ext.top_domain_under_public_suffix and (
-        init_ext.top_domain_under_public_suffix.lower() != ext.top_domain_under_public_suffix.lower()
-    ):
-        raw_signals.append(
-            f"跨網域轉址：從 '{init_ext.top_domain_under_public_suffix}' 跳轉至 '{ext.top_domain_under_public_suffix}'"
-        )
-        
-    if page_title:
-        title_obfuscated = detect_mixed_script_obfuscation(page_title)
-        if title_obfuscated:
-            raw_signals.append(
-                f"網頁標題包含異質字元混排混淆（{', '.join(title_obfuscated[:3])}），疑似規避關鍵字審查"
-            )
-
-    dedup_signals = list(dict.fromkeys(raw_signals))
     created_utc, age_days = _lookup_domain_age(ext.top_domain_under_public_suffix)
 
     return DomainTraceResult(

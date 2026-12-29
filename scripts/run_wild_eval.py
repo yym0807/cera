@@ -52,6 +52,7 @@ from backend.schemas import (
     FormScanResult,
     SSLInspectionResult,
 )
+from backend.tools.domain_tracer import build_url_signals
 from backend.tools.ssrf_guard import check_url_ssrf, make_playwright_route_guard
 
 # 與 extension/content_extractor.js 一致的 DOM 清洗與脫敏腳本
@@ -666,7 +667,7 @@ def _compute_metrics_from_reports(
 
 def cmd_score(args: argparse.Namespace) -> None:
     run_dir = Path(args.run_dir)
-    csv_path = run_dir / "review.csv"
+    csv_path = Path(args.csv) if getattr(args, "csv", "") else (run_dir / "review.csv")
     snap_dir = run_dir / "snapshots"
 
     if not csv_path.exists():
@@ -757,6 +758,160 @@ def cmd_score(args: argparse.Namespace) -> None:
     print(f"\n✅ 已輸出統計報表：{summary_path}")
 
 
+def build_ablation_review_artifacts(
+    run_dir: Path,
+    target_rows: list[dict[str, Any]],
+    variant: str,
+) -> tuple[Path, Path]:
+    """依據 ablation_<variant>/*.json 與原凍結截圖，產出視覺化審查表與對照 CSV（免重跑 LLM）。"""
+    snap_dir = run_dir / "snapshots"
+    shot_dir = run_dir / "screenshots"
+    ab_dir = run_dir / f"ablation_{variant}"
+    csv_out = run_dir / f"ablation_{variant}_review.csv"
+    html_out = run_dir / f"ablation_{variant}_review.html"
+
+    rows: list[dict[str, Any]] = []
+    cards_html: list[str] = []
+
+    for r in target_rows:
+        cid = r["id"]
+        ab_file = ab_dir / f"{cid}.json"
+        snap_file = snap_dir / f"{cid}.json"
+        if not ab_file.exists():
+            continue
+
+        ab_data = json.loads(ab_file.read_text(encoding="utf-8"))
+        snap_data = json.loads(snap_file.read_text(encoding="utf-8")) if snap_file.exists() else {}
+        cap = snap_data.get("capture_meta") or {}
+        report = ab_data["report"]
+
+        shot_rel = f"screenshots/{cid}.jpg"
+        has_shot = (shot_dir / f"{cid}.jpg").exists()
+
+        ocr_info = report.get("ocr_info") or {}
+        ocr_boxes = len(ocr_info.get("detected_boxes") or [])
+        dom_info = report.get("domain_info") or {}
+        ssl_info = report.get("ssl_info") or {}
+
+        orig_score = ab_data.get("orig_score")
+        new_score = report.get("risk_score")
+        level = report.get("risk_level", "error")
+        badge_cls = f"badge-{level}"
+        delta_txt = (
+            f"{int(new_score) - int(orig_score):+d}"
+            if orig_score is not None and new_score is not None
+            else "N/A"
+        )
+
+        rows.append(
+            {
+                "id": cid,
+                "group": r.get("group", ""),
+                "subgroup": r.get("subgroup", ""),
+                "human_label": r.get("human_label", ""),
+                "url": r.get("url", ""),
+                "orig_score": orig_score if orig_score is not None else "",
+                "new_score": new_score if new_score is not None else "",
+                "score_delta": delta_txt,
+                "risk_level": level,
+                "ext_tier": get_extension_tier(new_score),
+                "brand_mismatch": report.get("brand_identity_mismatch", False),
+                "claimed_brand": report.get("claimed_brand") or "",
+                "registered_domain": dom_info.get("registered_domain") or "",
+                "ssl_level": ssl_info.get("validation_level") or "",
+                "ocr_boxes": ocr_boxes,
+                "wall_ms": ab_data.get("wall_ms", 0),
+                "notes": r.get("notes", ""),
+            }
+        )
+
+        ev_items = "".join(
+            f"<li><strong>[{html.escape(str(e.get('category', '')))} / "
+            f"{html.escape(str(e.get('severity', '')))}]</strong> "
+            f"{html.escape(str(e.get('title', '')))}: "
+            f"{html.escape(str(e.get('detail', '')))}</li>"
+            for e in (report.get("evidences") or [])
+        )
+        img_block = (
+            f'<a href="{shot_rel}" target="_blank"><img src="{shot_rel}" alt="{html.escape(cid)}" /></a>'
+            if has_shot
+            else '<div class="no-img">無截圖</div>'
+        )
+        cards_html.append(
+            f"""
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <span class="cid">{html.escape(cid)}</span>
+                  <span class="tag">{html.escape(str(r.get("group", "")))} / {html.escape(str(r.get("subgroup", "")))}</span>
+                  <span class="tag hint">人工標註：{html.escape(str(r.get("human_label", "")))}</span>
+                </div>
+                <div class="score {badge_cls}">
+                  {html.escape(str(orig_score))} → {html.escape(str(new_score))} ({html.escape(delta_txt)})｜{html.escape(level)}
+                </div>
+              </div>
+              <div class="url">{html.escape(str(r.get("url", "")))}</div>
+              <div class="grid">
+                <div class="shot">{img_block}</div>
+                <div class="meta">
+                  <div><b>擷取狀態：</b>HTTP {html.escape(str(cap.get("http_status")))}｜標題：{html.escape(str(cap.get("page_title") or "（無）"))}</div>
+                  <div><b>宣稱品牌：</b>{html.escape(str(report.get("claimed_brand") or "無"))}｜<b>品牌對撞：</b>{html.escape(str(report.get("brand_identity_mismatch")))}｜<b>OCR：</b>{ocr_boxes} 區</div>
+                  <div><b>真實身分：</b>{html.escape(str(report.get("verified_identity") or "—"))}</div>
+                  <div class="summary"><b>摘要：</b>{html.escape(str(report.get("executive_summary") or "—"))}</div>
+                  <ul class="ev">{ev_items}</ul>
+                </div>
+              </div>
+            </div>
+            """
+        )
+
+    if rows:
+        with csv_out.open("w", encoding="utf-8-sig", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(rows)
+
+    doc = f"""<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8" />
+<title>CERA 凍結重測審查表 ({html.escape(variant)})</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans TC", sans-serif; background: #f3f4f6; margin: 20px; color: #111827; }}
+  h1 {{ margin-bottom: 6px; }}
+  .guide {{ background: #fff; border: 1px solid #d1d5db; border-radius: 8px; padding: 12px 16px; margin-bottom: 18px; font-size: 13px; }}
+  .card {{ background: #fff; border: 1px solid #d1d5db; border-radius: 10px; padding: 14px; margin-bottom: 16px; }}
+  .card-head {{ display: flex; justify-content: space-between; align-items: center; gap: 10px; }}
+  .cid {{ font-weight: 800; font-size: 15px; margin-right: 8px; }}
+  .tag {{ background: #e5e7eb; padding: 2px 8px; border-radius: 999px; font-size: 12px; margin-right: 6px; }}
+  .hint {{ background: #dbeafe; color: #1e40af; }}
+  .score {{ font-weight: 700; padding: 4px 10px; border-radius: 6px; font-size: 13px; }}
+  .badge-safe {{ background: #dcfce7; color: #166534; }}
+  .badge-suspicious {{ background: #fef9c3; color: #854d0e; }}
+  .badge-high_risk {{ background: #fee2e2; color: #991b1b; }}
+  .badge-error {{ background: #e5e7eb; color: #374151; }}
+  .url {{ font-family: monospace; font-size: 12px; color: #4b5563; word-break: break-all; margin: 6px 0 10px; }}
+  .grid {{ display: grid; grid-template-columns: 380px 1fr; gap: 14px; align-items: start; }}
+  .shot img {{ width: 100%; border: 1px solid #d1d5db; border-radius: 6px; }}
+  .no-img {{ height: 210px; display: flex; align-items: center; justify-content: center; background: #f9fafb; border: 1px dashed #9ca3af; border-radius: 6px; color: #6b7280; }}
+  .meta {{ font-size: 13px; line-height: 1.5; }}
+  .summary {{ margin: 8px 0; padding: 8px; background: #f9fafb; border-radius: 6px; }}
+  .ev {{ margin: 6px 0 0; padding-left: 18px; font-size: 12px; color: #374151; }}
+  .ev li {{ margin-bottom: 4px; }}
+</style>
+</head>
+<body>
+  <h1>CERA 凍結快照重測審查表：{html.escape(variant)}（共 {len(rows)} 筆）</h1>
+  <div class="guide">
+    右上角分數格式為 <code>修改前 (full) → 修改後 ({html.escape(variant)}) (變化量)｜新風險等級</code>，截圖沿用原凍結快照。
+  </div>
+  {"".join(cards_html)}
+</body>
+</html>"""
+    html_out.write_text(doc, encoding="utf-8")
+    return html_out, csv_out
+
+
 def cmd_ablation(args: argparse.Namespace) -> None:
     """從已凍結快照重播指定消融組，確保不因網站事後下架影響公平比較。"""
     run_dir = Path(args.run_dir)
@@ -810,6 +965,18 @@ def cmd_ablation(args: argparse.Namespace) -> None:
 
         # 凍結網路層工具回傳，避免連回原始釣魚站或受網路波動影響
         dom_fixture = DomainTraceResult(**orig_report["domain_info"])
+        if variant == "full_replay":
+            # 套用新版 domain_tracer 規則重算網址異常訊號，避免沿用舊快照的 LOTS 外溢雜訊
+            dom_fixture = dom_fixture.model_copy(
+                update={
+                    "suspicious_url_signals": build_url_signals(
+                        original_url=dom_fixture.original_url,
+                        final_url=dom_fixture.final_url,
+                        redirect_chain=dom_fixture.redirect_chain,
+                        page_title=cap.get("page_title"),
+                    )
+                }
+            )
         ssl_fixture = SSLInspectionResult(**orig_report["ssl_info"])
         ct_fixture = (
             CTLogResult(**orig_report["ct_logs"])
@@ -884,25 +1051,41 @@ def cmd_ablation(args: argparse.Namespace) -> None:
     m_full = _compute_metrics_from_reports(target_rows, load_full, threshold=40)
     m_ab = _compute_metrics_from_reports(target_rows, load_ab, threshold=40)
 
-    comp_md = "\n".join(
-        [
-            f"# CERA 消融實驗對照：`full` vs. `{variant}`（`risk_score >= 40`）",
-            "",
-            "| 指標 | `full`（完整版） | `" + variant + "` | 變化量 |",
-            "| :--- | :---: | :---: | :---: |",
-            f"| Accuracy | {m_full['accuracy']*100:.2f}% | {m_ab['accuracy']*100:.2f}% | {(m_ab['accuracy']-m_full['accuracy'])*100:+.2f}% |",
-            f"| Precision | {m_full['precision']*100:.2f}% | {m_ab['precision']*100:.2f}% | {(m_ab['precision']-m_full['precision'])*100:+.2f}% |",
-            f"| Recall | {m_full['recall']*100:.2f}% | {m_ab['recall']*100:.2f}% | {(m_ab['recall']-m_full['recall'])*100:+.2f}% |",
-            f"| F1-Score | {m_full['f1']*100:.2f}% | {m_ab['f1']*100:.2f}% | {(m_ab['f1']-m_full['f1'])*100:+.2f}% |",
-            f"| Overall FPR | {m_full['fpr_overall']*100:.2f}% | {m_ab['fpr_overall']*100:.2f}% | {(m_ab['fpr_overall']-m_full['fpr_overall'])*100:+.2f}% |",
-            f"| LOTS FPR | {m_full['lots_hard_negative']['fpr']*100:.2f}% | {m_ab['lots_hard_negative']['fpr']*100:.2f}% | {(m_ab['lots_hard_negative']['fpr']-m_full['lots_hard_negative']['fpr'])*100:+.2f}% |",
-            f"| 平均耗時 (ms) | {m_full['latency_ms']['mean']} | {m_ab['latency_ms']['mean']} | {m_ab['latency_ms']['mean']-m_full['latency_ms']['mean']:+.1f} |",
-        ]
-    )
+    cm_full = m_full["confusion_matrix"]
+    cm_ab = m_ab["confusion_matrix"]
+    comp_lines = [
+        f"# CERA 消融／重測實驗對照：`full` vs. `{variant}`（`risk_score >= 40`）",
+        "",
+        "| 指標 | `full`（修改前） | `" + variant + "` | 變化量 |",
+        "| :--- | :---: | :---: | :---: |",
+        f"| Confusion Matrix (TP/TN/FP/FN) | {cm_full['TP']}/{cm_full['TN']}/{cm_full['FP']}/{cm_full['FN']} | {cm_ab['TP']}/{cm_ab['TN']}/{cm_ab['FP']}/{cm_ab['FN']} | — |",
+        f"| Accuracy | {m_full['accuracy']*100:.2f}% | {m_ab['accuracy']*100:.2f}% | {(m_ab['accuracy']-m_full['accuracy'])*100:+.2f}% |",
+        f"| Precision | {m_full['precision']*100:.2f}% | {m_ab['precision']*100:.2f}% | {(m_ab['precision']-m_full['precision'])*100:+.2f}% |",
+        f"| Recall | {m_full['recall']*100:.2f}% | {m_ab['recall']*100:.2f}% | {(m_ab['recall']-m_full['recall'])*100:+.2f}% |",
+        f"| F1-Score | {m_full['f1']*100:.2f}% | {m_ab['f1']*100:.2f}% | {(m_ab['f1']-m_full['f1'])*100:+.2f}% |",
+        f"| Overall FPR | {m_full['fpr_overall']*100:.2f}% | {m_ab['fpr_overall']*100:.2f}% | {(m_ab['fpr_overall']-m_full['fpr_overall'])*100:+.2f}% |",
+        f"| LOTS FPR | {m_full['lots_hard_negative']['fpr']*100:.2f}% | {m_ab['lots_hard_negative']['fpr']*100:.2f}% | {(m_ab['lots_hard_negative']['fpr']-m_full['lots_hard_negative']['fpr'])*100:+.2f}% |",
+        f"| 平均耗時 (ms) | {m_full['latency_ms']['mean']} | {m_ab['latency_ms']['mean']} | {m_ab['latency_ms']['mean']-m_full['latency_ms']['mean']:+.1f} |",
+    ]
+    if m_ab["misclassified"]:
+        comp_lines += ["", f"## `{variant}` 剩餘誤判案例（`>= 40`）"]
+        for mc in m_ab["misclassified"]:
+            comp_lines.append(f"- **{mc['type']}** `{mc['id']}` (score={mc['score']}, {mc['level']}): {mc['url']}")
+    else:
+        comp_lines += ["", f"## `{variant}` 剩餘誤判案例（`>= 40`）", "- 無（0 FP / 0 FN）"]
+
+    comp_md = "\n".join(comp_lines)
     comp_path = run_dir / f"ablation_{variant}_summary.md"
     comp_path.write_text(comp_md + "\n", encoding="utf-8")
+    (run_dir / f"ablation_{variant}_metrics.json").write_text(
+        json.dumps({"full": m_full, variant: m_ab}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    review_html, review_csv = build_ablation_review_artifacts(run_dir, target_rows, variant)
     print("\n" + comp_md)
     print(f"\n✅ 已輸出消融報告：{comp_path}")
+    print(f"✅ 已輸出視覺審查表：{review_html}")
+    print(f"✅ 已輸出對照標註檔：{review_csv}")
 
 
 def main() -> None:
@@ -921,9 +1104,10 @@ def main() -> None:
     p_score = sub.add_parser("score", help="依據人工標註之 review.csv 計算量化指標")
     p_score.add_argument("--run-dir", required=True, help="collect 產生的輸出目錄路徑")
 
-    p_ab = sub.add_parser("ablation", help="從凍結快照重播消融實驗")
+    p_ab = sub.add_parser("ablation", help="從凍結快照重播消融或規則更新後重測實驗")
     p_ab.add_argument("--run-dir", required=True, help="collect 產生的輸出目錄路徑")
-    p_ab.add_argument("--variant", choices=["no_ocr", "no_brand_verifier"], required=True)
+    p_ab.add_argument("--csv", default="", help="選填：指定人工標註 CSV 路徑（預設使用 run-dir 內的 review.csv）")
+    p_ab.add_argument("--variant", choices=["no_ocr", "no_brand_verifier", "full_replay"], required=True)
     p_ab.add_argument("--resume", action="store_true", help="略過已完成的消融樣本")
     p_ab.add_argument("--delay", type=float, default=1.5, help="每筆間隔秒數")
 
